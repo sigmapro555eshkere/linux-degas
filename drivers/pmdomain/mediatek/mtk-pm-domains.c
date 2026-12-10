@@ -5,6 +5,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -22,6 +23,7 @@
 #include "mt6795-pm-domains.h"
 #include "mt6858-pm-domains.h"
 #include "mt6893-pm-domains.h"
+#include "mt6897-pm-domains.h"
 #include "mt8167-pm-domains.h"
 #include "mt8173-pm-domains.h"
 #include "mt8183-pm-domains.h"
@@ -475,19 +477,82 @@ static int scpsys_hwv_power_off(struct generic_pm_domain *genpd)
 	return scpsys_hwv_power_off_internal(pd);
 }
 
+static int scpsys_staged_power_off(struct scpsys_domain *pd)
+{
+	struct regmap *base = pd->scpsys->base;
+	const struct scpsys_domain_data *data = pd->data;
+	u32 status;
+	int ret;
+
+	ret = regmap_clear_bits(base, data->ctl_offs, PWR_ON_BIT);
+	if (ret)
+		return ret;
+
+	ret = regmap_read_poll_timeout(base, data->pwr_sta_offs, status,
+				       !(status & data->sta_mask),
+				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (ret)
+		return ret;
+
+	ret = regmap_clear_bits(base, data->ctl_offs, PWR_ON_2ND_BIT);
+	if (ret)
+		return ret;
+
+	return regmap_read_poll_timeout(base, data->pwr_sta2nd_offs, status,
+					!(status & data->sta2nd_mask),
+					MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+}
+
+static int scpsys_staged_power_on(struct scpsys_domain *pd)
+{
+	struct regmap *base = pd->scpsys->base;
+	const struct scpsys_domain_data *data = pd->data;
+	u32 status;
+	int ret;
+
+	ret = regmap_set_bits(base, data->ctl_offs, PWR_ON_BIT);
+	if (ret)
+		return ret;
+
+	ret = regmap_read_poll_timeout(base, data->pwr_sta_offs, status,
+				       status & data->sta_mask,
+				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (ret)
+		goto clear_requests;
+
+	fsleep(50);
+	ret = regmap_set_bits(base, data->ctl_offs, PWR_ON_2ND_BIT);
+	if (ret)
+		goto clear_requests;
+
+	ret = regmap_read_poll_timeout(base, data->pwr_sta2nd_offs, status,
+				       status & data->sta2nd_mask,
+				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (!ret)
+		return 0;
+
+clear_requests:
+	if (scpsys_staged_power_off(pd))
+		dev_err(pd->scpsys->dev, "failed to unwind power-on of %s\n",
+			data->name);
+	return ret;
+}
+
 static int scpsys_ctl_pwrseq_on(struct scpsys_domain *pd)
 {
 	struct scpsys *scpsys = pd->scpsys;
 	bool do_rtff_nrestore, tmp;
 	int ret;
 
-	/* subsys power on */
-	regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ON_BIT);
-	regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ON_2ND_BIT);
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGED_PWR_ACK)) {
+		ret = scpsys_staged_power_on(pd);
+	} else {
+		regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ON_BIT);
+		regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ON_2ND_BIT);
 
-	/* wait until PWR_ACK = 1 */
-	ret = readx_poll_timeout(scpsys_domain_is_on, pd, tmp, tmp, MTK_POLL_DELAY_US,
-				 MTK_POLL_TIMEOUT);
+		ret = readx_poll_timeout(scpsys_domain_is_on, pd, tmp, tmp,
+					 MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	}
 	if (ret < 0)
 		return ret;
 
@@ -578,11 +643,27 @@ static int scpsys_ctl_pwrseq_off(struct scpsys_domain *pd)
 	}
 
 	/* subsys power off */
-	regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ISO_BIT);
+	ret = regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_ISO_BIT);
 
 	/* Wait for RTFF HW to sync buck isolation state if this is PCIe PHY RTFF */
 	if (pd->data->rtff_type == SCPSYS_RTFF_TYPE_PCIE_PHY)
 		udelay(1);
+
+	/* MT6897 deasserts the primary request and ACK first. */
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_STAGED_PWR_ACK)) {
+		if (ret)
+			return ret;
+
+		ret = regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
+		if (ret)
+			return ret;
+
+		ret = regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_CLK_DIS_BIT);
+		if (ret)
+			return ret;
+
+		return scpsys_staged_power_off(pd);
+	}
 
 	regmap_set_bits(scpsys->base, pd->data->ctl_offs, PWR_CLK_DIS_BIT);
 	regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
@@ -1280,7 +1361,209 @@ static int scpsys_get_bus_protection(struct device *dev, struct scpsys *scpsys)
 	return 0;
 }
 
+static int scpsys_mt6897_md_power_off(struct generic_pm_domain *genpd)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+	struct regmap *base = pd->scpsys->base;
+	bool powered;
+	int ret;
+
+	ret = scpsys_bus_protect_enable(pd, 0);
+	if (ret)
+		return ret;
+
+	ret = regmap_clear_bits(base, pd->data->ctl_offs, PWR_ON_BIT);
+	if (ret)
+		return ret;
+
+	ret = readx_poll_timeout(scpsys_domain_is_on, pd, powered, !powered,
+				 MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (ret)
+		return ret;
+
+	/* MT6897 MD uses external buck isolation before asserting reset. */
+	ret = regmap_set_bits(base, pd->data->ext_buck_iso_offs,
+			      pd->data->ext_buck_iso_mask);
+	if (ret)
+		return ret;
+
+	return regmap_clear_bits(base, pd->data->ctl_offs, PWR_RST_B_BIT);
+}
+
+static const char * const mt6897_audio_clock_names[] = {
+	"audio", "audio-0", "audio-1", "audio-2",
+};
+
+static int scpsys_mt6897_audio_power_on(struct generic_pm_domain *genpd)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+	int ret;
+
+	/* The LK CONN and MD domains must register before the clock modules. */
+	if (!pd->num_clks) {
+		for (int i = 0; i < ARRAY_SIZE(mt6897_audio_clock_names); i++)
+			pd->clks[i].id = mt6897_audio_clock_names[i];
+		ret = devm_clk_bulk_get(pd->scpsys->dev,
+				       ARRAY_SIZE(mt6897_audio_clock_names), pd->clks);
+		if (ret)
+			return ret;
+		pd->num_clks = ARRAY_SIZE(mt6897_audio_clock_names);
+	}
+
+	return scpsys_power_on(genpd);
+}
+
+static struct scpsys_domain *scpsys_mt6897_init_audio(struct scpsys *scpsys)
+{
+	struct device *dev = scpsys->dev;
+	struct scpsys_domain *pd;
+	u32 status, mask;
+	int ret;
+
+	pd = devm_kzalloc(dev, sizeof(*pd), GFP_KERNEL);
+	if (!pd)
+		return ERR_PTR(-ENOMEM);
+	pd->clks = devm_kcalloc(dev, ARRAY_SIZE(mt6897_audio_clock_names),
+			      sizeof(*pd->clks), GFP_KERNEL);
+	if (!pd->clks)
+		return ERR_PTR(-ENOMEM);
+
+	pd->scpsys = scpsys;
+	pd->data = &mt6897_audio_domain;
+	ret = regmap_read(scpsys->base, pd->data->ctl_offs, &status);
+	if (ret)
+		return ERR_PTR(ret);
+	mask = pd->data->sta_mask | pd->data->sta2nd_mask;
+	if ((status & mask) && (status & mask) != mask)
+		return ERR_PTR(-EBUSY);
+
+	pd->genpd.name = pd->data->name;
+	pd->genpd.power_on = scpsys_mt6897_audio_power_on;
+	pd->genpd.power_off = scpsys_power_off;
+	if (status & mask)
+		pd->genpd.flags = GENPD_FLAG_ALWAYS_ON;
+	ret = pm_genpd_init(&pd->genpd, NULL, !(status & mask));
+	if (ret)
+		return ERR_PTR(ret);
+
+	return pd;
+}
+
+/* HACK(degas): expose the required domains on the LK one-cell ABI. */
+static int scpsys_probe_mt6897(struct device *dev)
+{
+	const struct scpsys_domain_data *data = &mt6897_conn_domain;
+	const unsigned int count = MT6897_POWER_DOMAIN_AUDIO + 1;
+	struct device_node *np = dev->of_node;
+	u32 status, ack_mask = data->sta_mask | data->sta2nd_mask;
+	struct scpsys_domain *pd, *audio = NULL, *md = NULL;
+	struct scpsys *scpsys;
+	struct regmap *infra;
+	bool is_off;
+	int ret;
+
+	scpsys = devm_kzalloc(dev, struct_size(scpsys, domains, count), GFP_KERNEL);
+	if (!scpsys)
+		return -ENOMEM;
+
+	pd = devm_kzalloc(dev, sizeof(*pd), GFP_KERNEL);
+	if (!pd)
+		return -ENOMEM;
+
+	/* The stock SPM clocks belong to other domains, not the controller. */
+	scpsys->base = device_node_to_regmap(np);
+	if (IS_ERR(scpsys->base))
+		return dev_err_probe(dev, PTR_ERR(scpsys->base), "cannot get SPM regmap\n");
+
+	infra = syscon_regmap_lookup_by_phandle(np, "ifr-bus");
+	if (IS_ERR(infra))
+		return dev_err_probe(dev, PTR_ERR(infra),
+				     "cannot get CONN AXI protection regmap\n");
+
+	scpsys->bus_prot = devm_kmalloc(dev, sizeof(*scpsys->bus_prot), GFP_KERNEL);
+	if (!scpsys->bus_prot)
+		return -ENOMEM;
+
+	scpsys->dev = dev;
+	scpsys->bus_prot[0] = infra;
+	scpsys->bus_prot_index[BUS_PROT_BLOCK_INFRA] = 0;
+
+	ret = regmap_read(scpsys->base, data->ctl_offs, &status);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot read CONN power status\n");
+
+	is_off = !(status & ack_mask);
+	if (!is_off && (status & ack_mask) != ack_mask)
+		return dev_err_probe(dev, -EBUSY, "inconsistent CONN acknowledgements: %#x\n",
+				     status);
+
+	pd->scpsys = scpsys;
+	pd->data = data;
+	pd->genpd.name = data->name;
+	pd->genpd.power_on = scpsys_power_on;
+	pd->genpd.power_off = scpsys_power_off;
+	/* Leave a domain already owned by firmware powered. */
+	if (!is_off)
+		pd->genpd.flags = GENPD_FLAG_ALWAYS_ON;
+
+	ret = pm_genpd_init(&pd->genpd, NULL, is_off);
+	if (ret)
+		return ret;
+
+	scpsys->domains[MT6897_POWER_DOMAIN_CONN] = &pd->genpd;
+	if (of_property_read_bool(np, "mediatek,degas-modem-domain")) {
+		md = devm_kzalloc(dev, sizeof(*md), GFP_KERNEL);
+		if (!md) {
+			ret = -ENOMEM;
+			goto remove_conn;
+		}
+
+		md->scpsys = scpsys;
+		md->data = &mt6897_md_domain;
+		md->genpd.name = md->data->name;
+		md->genpd.power_on = scpsys_power_on;
+		md->genpd.power_off = scpsys_mt6897_md_power_off;
+
+		/* Preserve the LK handoff until CCCI requests modem power. */
+		ret = pm_genpd_init(&md->genpd, NULL, true);
+		if (ret)
+			goto remove_conn;
+
+		scpsys->domains[MT6897_POWER_DOMAIN_MD] = &md->genpd;
+	}
+
+	scpsys->pd_data.domains = scpsys->domains;
+	if (of_property_read_bool(np, "mediatek,degas-audio-domain")) {
+		audio = scpsys_mt6897_init_audio(scpsys);
+		if (IS_ERR(audio)) {
+			ret = PTR_ERR(audio);
+			goto remove_md;
+		}
+		scpsys->domains[MT6897_POWER_DOMAIN_AUDIO] = &audio->genpd;
+	}
+
+	scpsys->pd_data.num_domains = count;
+	ret = of_genpd_add_provider_onecell(np, &scpsys->pd_data);
+	if (ret) {
+		if (audio)
+			pm_genpd_remove(&audio->genpd);
+		goto remove_md;
+	}
+
+	dev_info(dev, "registered CONN power domain %u (%s at boot, PWR_CON %#010x)\n",
+		 MT6897_POWER_DOMAIN_CONN, is_off ? "off" : "on", status);
+	return 0;
+
+remove_md:
+	if (md)
+		pm_genpd_remove(&md->genpd);
+remove_conn:
+	pm_genpd_remove(&pd->genpd);
+	return dev_err_probe(dev, ret, "cannot register MT6897 power domains\n");
+}
+
 static const struct of_device_id scpsys_of_match[] = {
+	{ .compatible = "mediatek,mt6897-scpsys" },
 	{
 		.compatible = "mediatek,mt6735-power-controller",
 		.data = &mt6735_scpsys_data,
@@ -1362,6 +1645,9 @@ static int scpsys_probe(struct platform_device *pdev)
 	int num_domains, ret;
 	u8 num_added_pds = 0;
 	u8 *added_pds_idx;
+
+	if (of_device_is_compatible(np, "mediatek,mt6897-scpsys"))
+		return scpsys_probe_mt6897(dev);
 
 	soc = of_device_get_match_data(&pdev->dev);
 	if (!soc) {

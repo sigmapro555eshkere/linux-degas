@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+
+&i2c10 {
+	status = "disabled";
+};
+
+&{/} {
+	/* HACK(degas): use the LK I2C10 pins while native I2C is unavailable. */
+	i2c-battery {
+		compatible = "i2c-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		scl-gpios = <&pio 157 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&pio 158 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+
+		fuel-gauge@55 {
+			compatible = "ti,bq28z610";
+			reg = <0x55>;
+		};
+	};
+};

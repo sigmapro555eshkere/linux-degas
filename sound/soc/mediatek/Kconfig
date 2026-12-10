@@ -363,6 +363,37 @@ config SND_SOC_MT8365_MT6357
 	  Select Y if you have such device.
 	  If unsure select "N".
 
+config SND_SOC_MT6897
+	tristate "ASoC support for MediaTek MT6897 chip"
+	depends on ARCH_MEDIATEK
+	select SND_SOC_MEDIATEK
+	help
+	  This adds ASoC driver for MediaTek MT6897 boards
+	  that can be used with other codecs.
+	  Select Y if you have such device.
+	  If unsure select "N".
+
+config SND_SOC_MT6897_DEGAS
+	tristate "Xiaomi 14T audio"
+	depends on SND_SOC_MT6897 && I2C && SPMI
+	select SND_SOC_AW88261
+	select SND_SOC_MT6368
+	help
+	  Connect the MT6897 to the Xiaomi 14T smart amplifiers and MT6368
+	  microphone codec.
+
+config SND_SOC_MT6897_MT6368
+	tristate "ASoC audio driver for MT6897 with MT6368 and smart amplifiers"
+	depends on SND_SOC_MT6897
+	depends on I2C
+	select SND_SOC_AW88395
+	select SND_SOC_MT6368
+	help
+	  This adds support for the ASoC machine driver for MediaTek MT6897
+	  boards with the MT6368 PMIC codec and Awinic smart amplifiers.
+	  Select Y if you have such device.
+	  If unsure select "N".
+
 config SND_SOC_MT8196
 	tristate "ASoC support for Mediatek MT8196 chip"
 	depends on ARCH_MEDIATEK

@@ -18,6 +18,30 @@ config COMMON_CLK_MEDIATEK_FHCTL
 	  This driver supports MediaTek frequency hopping and
 	  spread spectrum clocking features.
 
+config COMMON_CLK_MT6897_SRCLKEN_DIAG
+	tristate "MT6897 CONNSYS source-clock diagnostics"
+	depends on ARM64 && OF && DEBUG_FS
+	help
+	  Expose read-only snapshots of the resource controller mode and
+	  the WLAN and CONNSYS clock requests on MT6897 through debugfs.
+
+	  Choose M to inspect the controller after boot using the
+	  clk-mt6897-srclken-diag module.
+
+config COMMON_CLK_MT6897_MODEM
+	tristate "MT6897 clocks for CCIF and DPMAIF"
+	depends on ARM64 && OF
+	select COMMON_CLK_MEDIATEK
+	help
+	  Register the MT6897 top-level clocks and the infracfg_ao clock
+	  gates used by the modem host interfaces.
+
+config COMMON_CLK_MT6897_AUDIO
+	tristate "MT6897 audio peripheral clocks"
+	depends on COMMON_CLK_MT6897_MODEM
+	help
+	  Register the peripheral clock gates used by the MT6897 audio domain.
+
 config COMMON_CLK_MT2701
 	bool "Clock driver for MediaTek MT2701"
 	depends on (ARCH_MEDIATEK && ARM) || COMPILE_TEST

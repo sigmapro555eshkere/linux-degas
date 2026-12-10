@@ -8134,6 +8134,16 @@ void wiphy_apply_custom_regulatory(struct wiphy *wiphy,
 				   const struct ieee80211_regdomain *regd);
 
 /**
+ * wiphy_apply_custom_regulatory_rtnl - apply a driver regulatory domain
+ * @wiphy: wireless device to update
+ * @regd: custom regulatory domain to apply
+ *
+ * The caller must hold RTNL and must not hold the wiphy mutex.
+ */
+void wiphy_apply_custom_regulatory_rtnl(struct wiphy *wiphy,
+				       const struct ieee80211_regdomain *regd);
+
+/**
  * freq_reg_info - get regulatory information for the given frequency
  * @wiphy: the wiphy for which we want to process this rule for
  * @center_freq: Frequency in KHz for which we want regulatory information for

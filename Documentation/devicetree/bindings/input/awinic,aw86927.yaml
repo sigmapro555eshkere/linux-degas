@@ -23,15 +23,15 @@ properties:
 
   reset-gpios:
     maxItems: 1
+    description: Reset GPIO, if reset is managed by this device.
 
   interrupts:
     maxItems: 1
+    description: Optional interrupt output used to report faults.
 
 required:
   - compatible
   - reg
-  - reset-gpios
-  - interrupts
 
 additionalProperties: false
 

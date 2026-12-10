@@ -7,6 +7,8 @@
  * Copyright 2013 Linaro Limited; author Roy Franz
  */
 
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 #include <linux/efi.h>
 #include <linux/libfdt.h>
 #include <asm/efi.h>
@@ -15,6 +17,102 @@
 
 #define EFI_DT_ADDR_CELLS_DEFAULT 2
 #define EFI_DT_SIZE_CELLS_DEFAULT 2
+
+extern const u8 __dtbo_degas_wifi_begin[], __dtbo_degas_wifi_end[];
+extern const u8 __dtbo_degas_modem_begin[], __dtbo_degas_modem_end[];
+extern const u8 __dtbo_degas_audio_begin[], __dtbo_degas_audio_end[];
+extern const u8 __dtbo_degas_battery_begin[], __dtbo_degas_battery_end[];
+
+static int degas_poll_volume_up(void *fdt)
+{
+	int keys = fdt_path_offset(fdt, "/gpio_keys");
+	const fdt32_t *code, *gpios;
+	int key, gpio, len, ret;
+
+	if (keys < 0 || fdt_node_check_compatible(fdt, keys, "gpio-keys"))
+		return 0;
+
+	key = fdt_first_subnode(fdt, keys);
+	if (key < 0 || key != fdt_subnode_offset(fdt, keys, "volup-key") ||
+	    fdt_next_subnode(fdt, key) != -FDT_ERR_NOTFOUND)
+		return 0;
+
+	code = fdt_getprop(fdt, key, "linux,code", &len);
+	if (!code || len != sizeof(*code) || fdt32_ld(code) != KEY_VOLUMEUP)
+		return 0;
+
+	gpios = fdt_getprop(fdt, key, "gpios", &len);
+	if (!gpios || len != 3 * sizeof(*gpios) || fdt32_ld(gpios + 1) != 32 ||
+	    fdt32_ld(gpios + 2) != GPIO_ACTIVE_LOW)
+		return 0;
+
+	gpio = fdt_node_offset_by_phandle(fdt, fdt32_ld(gpios));
+	if (gpio < 0 || fdt_node_check_compatible(fdt, gpio, "mediatek,mt6897-pinctrl"))
+		return 0;
+
+	/* HACK(degas): the GPIO-only pinctrl used by Fedora has no EINT. */
+	ret = fdt_delprop(fdt, key, "wakeup-source");
+	if (ret && ret != -FDT_ERR_NOTFOUND)
+		return ret;
+
+	ret = fdt_setprop_u32(fdt, keys, "poll-interval", 20);
+	if (ret)
+		return ret;
+
+	return fdt_setprop_string(fdt, keys, "compatible", "gpio-keys-polled");
+}
+
+static bool degas_has_wifi_reservations(const void *fdt)
+{
+	int reserved = fdt_path_offset(fdt, "/reserved-memory");
+	int consys = fdt_path_offset(fdt, "/consys@18000000");
+	int wifi = fdt_path_offset(fdt, "/wifi@18000000");
+	const fdt32_t *region, *emi_size;
+	const fdt64_t *base, *reg;
+	int node, len;
+
+	if (reserved < 0 || consys < 0 || wifi < 0)
+		return false;
+
+	region = fdt_getprop(fdt, wifi, "memory-region", &len);
+	if (!region || len != sizeof(*region))
+		return false;
+	node = fdt_node_offset_by_phandle(fdt, fdt32_ld(region));
+	if (node < 0 || fdt_parent_offset(fdt, node) != reserved ||
+	    fdt_node_check_compatible(fdt, node, "shared-dma-pool") ||
+	    !fdt_getprop(fdt, node, "no-map", NULL))
+		return false;
+
+	node = fdt_node_offset_by_compatible(fdt, reserved, "mediatek,consys_emi_reserved");
+	if (node < 0 || fdt_parent_offset(fdt, node) != reserved ||
+	    !fdt_getprop(fdt, node, "no-map", NULL))
+		return false;
+
+	reg = fdt_getprop(fdt, node, "reg", &len);
+	if (!reg || len != 2 * sizeof(*reg))
+		return false;
+	base = fdt_getprop(fdt, consys, "emi-addr", &len);
+	if (!base || len != sizeof(*base) || fdt64_ld(base) != fdt64_ld(reg))
+		return false;
+	emi_size = fdt_getprop(fdt, consys, "emi-size", &len);
+	return emi_size && len == sizeof(*emi_size) && fdt32_ld(emi_size) &&
+	       fdt32_ld(emi_size) <= fdt64_ld(reg + 1);
+}
+
+static int degas_apply_overlay(void *fdt, const u8 *start, const u8 *end)
+{
+	unsigned long size = end - start;
+	void *overlay;
+	int ret;
+
+	if (efi_bs_call(allocate_pool, EFI_LOADER_DATA, size, &overlay) != EFI_SUCCESS)
+		return -FDT_ERR_NOSPACE;
+
+	memcpy(overlay, start, size);
+	ret = fdt_overlay_apply(fdt, overlay);
+	efi_bs_call(free_pool, overlay);
+	return ret;
+}
 
 static void fdt_update_cell_size(void *fdt)
 {
@@ -66,6 +164,68 @@ static efi_status_t update_fdt(void *orig_fdt, unsigned long orig_fdt_size,
 
 	if (status != 0)
 		goto fdt_set_fail;
+
+	if (IS_ENABLED(CONFIG_EFI_DEGAS_GPU_TEST) && efi_degas_gpu) {
+		status = efi_degas_gpu_fdt(fdt);
+		if (status) {
+			efi_err("Cannot add degas GPU nodes to device tree: %d\n", status);
+			goto fdt_set_fail;
+		}
+		efi_info("Added degas GPU nodes to device tree\n");
+
+		if (IS_BUILTIN(CONFIG_KEYBOARD_GPIO_POLLED)) {
+			status = degas_poll_volume_up(fdt);
+			if (status)
+				goto fdt_set_fail;
+		}
+
+		if (IS_ENABLED(CONFIG_EFI_DEGAS_BATTERY) &&
+		    !fdt_node_check_compatible(fdt, fdt_path_offset(fdt,
+					     "/i2c@11b72000/bq28z610@55"),
+					     "bq28z610")) {
+			status = degas_apply_overlay(fdt, __dtbo_degas_battery_begin,
+						     __dtbo_degas_battery_end);
+			if (status) {
+				efi_err("Cannot apply degas battery overlay: %d\n", status);
+				goto fdt_set_fail;
+			}
+		}
+
+		if (IS_ENABLED(CONFIG_EFI_DEGAS_AUDIO) &&
+		    !fdt_node_check_compatible(fdt, fdt_path_offset(fdt,
+					     "/mt6897-afe-pcm@11050000"),
+					     "mediatek,mt6897-sound")) {
+			status = degas_apply_overlay(fdt, __dtbo_degas_audio_begin,
+						     __dtbo_degas_audio_end);
+			if (status) {
+				efi_err("Cannot apply degas audio overlay: %d\n", status);
+				goto fdt_set_fail;
+			}
+		}
+
+		if (IS_ENABLED(CONFIG_EFI_DEGAS_WIFI_TEST) &&
+		    degas_has_wifi_reservations(fdt)) {
+			status = degas_apply_overlay(fdt, __dtbo_degas_wifi_begin,
+						     __dtbo_degas_wifi_end);
+			if (status) {
+				efi_err("Cannot apply degas WLAN overlay: %d\n", status);
+				goto fdt_set_fail;
+			}
+		} else if (IS_ENABLED(CONFIG_EFI_DEGAS_WIFI_TEST)) {
+			efi_info("Skipped degas WLAN overlay: LK EMI reservations unavailable\n");
+		}
+
+		if (IS_ENABLED(CONFIG_EFI_DEGAS_MODEM_TEST) &&
+		    fdt_getprop(fdt, fdt_path_offset(fdt, "/soc/mddriver"),
+				"ccci,modem_info_v2", NULL)) {
+			status = degas_apply_overlay(fdt, __dtbo_degas_modem_begin,
+						     __dtbo_degas_modem_end);
+			if (status) {
+				efi_err("Cannot apply degas modem overlay: %d\n", status);
+				goto fdt_set_fail;
+			}
+		}
+	}
 
 	/*
 	 * Delete all memory reserve map entries. When booting via UEFI,

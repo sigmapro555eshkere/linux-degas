@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Preserve the addresses, clocks, interrupts and modem tag from LK. */
+&scpsys {
+	mediatek,degas-modem-domain;
+};
+
+&{/soc/spmi@1cc04000} {
+	mediatek,degas-radio-pmic;
+};
+
+&{/soc/spmi@1cc04000/pmic@4} {
+	mediatek,degas-radio-pmic;
+
+	regulators {
+		compatible = "mediatek,mt6363-regulator-mt6895";
+		mediatek,degas-radio-rails = "VCN13", "VRFIO18",
+					     "VBUCK1", "VBUCK2", "VSRAM_MODEM";
+	};
+};
+
+&mddriver {
+	mediatek,md_id = <0>;
+	mediatek,mdhif_type = <6>;
+	mediatek,ap_plat_info = <6897>;
+	mediatek,md_generation = <6299>;
+	mediatek,offset_epon_md1 = <0x64 0x6>;
+	mediatek,cldma_capability = <14>;
+	mediatek,power_flow_config = <2>;
+	mediatek,srclken_o1 = <0x1000>;
+	ccci_spmsleep = <&scpsys>;
+	md_vmodem-supply = <&mt6363_vbuck2>;
+	md_vmodem = <800000 800000>;
+	md_vsram-supply = <&mt6363_vsram_modem>;
+	md_vsram = <800000 800000>;
+	md_vdigrf-supply = <&mt6363_vbuck1>;
+	md_vdigrf = <700000 700000>;
+};
+
+&ccifdriver {
+	mediatek,sram_size = <512>;
+	mediatek,ccif_hw_reset_ver = <1>;
+};
+
+&dpmaif {
+	mediatek,dpmaif_ver = <3>;
+	mediatek,dpmaif_cap = <4>;
+	net_spd_ver = <5>;
+	hw_reset_ver = <1>;
+};
+
+&gpio_usage_mapping {
+	GPIO_SIM1_HOT_PLUG = <&pio 58 0>;
+	GPIO_SIM2_HOT_PLUG = <&pio 59 0>;
+	GPIO_SIM1_SCLK = <&pio 66 0>;
+	GPIO_SIM1_SRST = <&pio 67 0>;
+	GPIO_SIM1_SIO = <&pio 68 0>;
+	GPIO_SIM2_SCLK = <&pio 69 0>;
+	GPIO_SIM2_SRST = <&pio 70 0>;
+	GPIO_SIM2_SIO = <&pio 71 0>;
+	GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN = <&pio 128 0>;
+};

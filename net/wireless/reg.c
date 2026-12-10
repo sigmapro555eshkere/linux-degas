@@ -2646,13 +2646,14 @@ static void handle_band_custom(struct wiphy *wiphy,
 				      MHZ_TO_KHZ(20));
 }
 
-/* Used by drivers prior to wiphy registration */
-void wiphy_apply_custom_regulatory(struct wiphy *wiphy,
-				   const struct ieee80211_regdomain *regd)
+void wiphy_apply_custom_regulatory_rtnl(struct wiphy *wiphy,
+				       const struct ieee80211_regdomain *regd)
 {
 	const struct ieee80211_regdomain *new_regd, *tmp;
 	enum nl80211_band band;
 	unsigned int bands_set = 0;
+
+	ASSERT_RTNL();
 
 	WARN(!(wiphy->regulatory_flags & REGULATORY_CUSTOM_REG),
 	     "wiphy should have REGULATORY_CUSTOM_REG\n");
@@ -2674,12 +2675,20 @@ void wiphy_apply_custom_regulatory(struct wiphy *wiphy,
 	if (IS_ERR(new_regd))
 		return;
 
-	rtnl_lock();
 	scoped_guard(wiphy, wiphy) {
 		tmp = get_wiphy_regdom(wiphy);
 		rcu_assign_pointer(wiphy->regd, new_regd);
 		rcu_free_regdom(tmp);
 	}
+}
+EXPORT_SYMBOL(wiphy_apply_custom_regulatory_rtnl);
+
+/* Used by drivers prior to wiphy registration */
+void wiphy_apply_custom_regulatory(struct wiphy *wiphy,
+				  const struct ieee80211_regdomain *regd)
+{
+	rtnl_lock();
+	wiphy_apply_custom_regulatory_rtnl(wiphy, regd);
 	rtnl_unlock();
 }
 EXPORT_SYMBOL(wiphy_apply_custom_regulatory);

@@ -369,6 +369,7 @@ static const struct mtk_eint_xt mtk_eint_xt = {
 int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
+	struct mtk_eint *eint;
 	int ret, i, j, count_reg_names;
 
 	if (!IS_ENABLED(CONFIG_EINT_MTK))
@@ -377,9 +378,24 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
 	if (!of_property_read_bool(np, "interrupt-controller"))
 		return -ENODEV;
 
-	hw->eint = devm_kzalloc(hw->dev, sizeof(*hw->eint), GFP_KERNEL);
-	if (!hw->eint)
+	eint = devm_kzalloc(hw->dev, sizeof(*eint), GFP_KERNEL);
+	if (!eint)
 		return -ENOMEM;
+
+	eint->dev = hw->dev;
+	eint->hw = hw->soc->eint_hw;
+	eint->pctl = hw;
+	eint->gpio_xlate = &mtk_eint_xt;
+
+	if (hw->soc->eint_init) {
+		ret = hw->soc->eint_init(eint);
+		if (!ret)
+			hw->eint = eint;
+
+		return ret;
+	}
+
+	hw->eint = eint;
 
 	count_reg_names = of_property_count_strings(np, "reg-names");
 	if (count_reg_names < 0)
@@ -414,11 +430,6 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
 		ret = -ENODEV;
 		goto err_free_eint;
 	}
-
-	hw->eint->dev = &pdev->dev;
-	hw->eint->hw = hw->soc->eint_hw;
-	hw->eint->pctl = hw;
-	hw->eint->gpio_xlate = &mtk_eint_xt;
 
 	ret = mtk_eint_do_init(hw->eint, hw->soc->eint_pin);
 	if (ret)

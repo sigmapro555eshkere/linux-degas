@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+config MTK_CCCI_UTIL
+	bool "MediaTek CCCI utility library (ccci_util)"
+	depends on ARCH_MEDIATEK && OF
+	default n
+	help
+	  Cross Core Communication Interface utility library: the shared-memory
+	  layout bookkeeping, the LK/modem tag parsing, the MD image header
+	  checking and logging/broadcast helpers used by the modem drivers.
+
+	  Build this into the kernel to register the modem reserved-memory
+	  handlers and read the LK handoff at boot.

@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/mediatek,mt6897-gpufreq.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6897 GPU Power and Frequency Controller
+
+maintainers:
+  - Nicolas Frattaroli <nicolas.frattaroli@collabora.com>
+
+description:
+  The GPU embedded controller (GPUEB) firmware controls GPU power and
+  frequency. The bootloader starts GPUEB before Linux boots.
+
+properties:
+  compatible:
+    const: mediatek,mt6897-gpufreq
+
+  reg:
+    maxItems: 1
+    description: GPUEB general purpose registers
+
+  mboxes:
+    maxItems: 1
+
+  mbox-names:
+    const: gpufreq
+
+  memory-region:
+    maxItems: 1
+    description: GPUEB reserved memory with the GPUFreq buffer at its start.
+
+  "#clock-cells":
+    const: 1
+    description: Index 0 reports the GPU core clock rate.
+
+  "#power-domain-cells":
+    const: 0
+
+  "#nvmem-cell-cells":
+    const: 0
+
+  shader-present:
+    type: object
+    additionalProperties: false
+    description: Firmware bitmask of enabled shader cores.
+
+required:
+  - compatible
+  - reg
+  - mboxes
+  - mbox-names
+  - memory-region
+  - "#clock-cells"
+  - "#power-domain-cells"
+  - "#nvmem-cell-cells"
+  - shader-present
+
+additionalProperties: false
+...

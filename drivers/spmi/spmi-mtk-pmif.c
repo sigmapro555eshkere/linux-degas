@@ -52,6 +52,7 @@ struct pmif_data {
 	u32	soc_chan;
 	u8	spmi_ver;
 	u32	num_spmi_buses;
+	bool	firmware_swinf_only;
 };
 
 struct pmif_bus {
@@ -418,7 +419,7 @@ static int pmif_spmi_write_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 	struct pmif *arb = to_mtk_pmif(ctrl);
 	struct ch_reg *inf_reg;
 	int ret;
-	u32 data, wdata, cmd;
+	u32 data, wdata = 0, cmd;
 	unsigned long flags;
 
 	/* Check for argument validation. */
@@ -644,6 +645,103 @@ static const struct pmif_data mt8196_pmif_arb = {
 	.num_spmi_buses = 2,
 };
 
+/* MT6897 uses the same SWINF2 offsets as MT8195. */
+static const struct pmif_data mt6897_pmif_arb = {
+	.regs = mt8195_regs,
+	.soc_chan = 2,
+	.firmware_swinf_only = true,
+};
+
+static int mt6897_spmi_write(struct spmi_controller *ctrl, u8 opc, u8 sid,
+			    u16 addr, const u8 *buf, size_t len)
+{
+	if (opc != SPMI_CMD_EXT_WRITEL || len != 1)
+		return -EOPNOTSUPP;
+
+	/* HACK(degas): keep the existing MT6368 FT3683 VTP sequence. */
+	if (sid == 5 && addr == 0x1c87)
+		return pmif_spmi_write_cmd(ctrl, opc, sid, addr, buf, len);
+
+	/* HACK(degas): this lab image allows the VRFIO18 pulse and rollback. */
+	if ((IS_ENABLED(CONFIG_SPMI_MTK_DEGAS_VRFIO18_TEST) ||
+	     IS_ENABLED(CONFIG_SPMI_MTK_DEGAS_CONN_RAILS_TEST)) && sid == 4 &&
+	    ((addr == 0x1f2c && (buf[0] == 0x0b || buf[0] == 0x0c)) ||
+	     (addr == 0x1bcd && (buf[0] == 0x00 || buf[0] == 0x01))))
+		return pmif_spmi_write_cmd(ctrl, opc, sid, addr, buf, len);
+
+	/* HACK(degas): allow only the VCN13 enable bit in this lab image. */
+	if ((IS_ENABLED(CONFIG_SPMI_MTK_DEGAS_VCN13_TEST) ||
+	     IS_ENABLED(CONFIG_SPMI_MTK_DEGAS_CONN_RAILS_TEST)) && sid == 4 &&
+	    addr == 0x1d07 && (buf[0] == 0x00 || buf[0] == 0x01))
+		return pmif_spmi_write_cmd(ctrl, opc, sid, addr, buf, len);
+
+	/* HACK(degas): limit MT6368 RF diagnostics to the observed EEA values. */
+	if (IS_ENABLED(CONFIG_SPMI_MTK_DEGAS_VCN33_TEST) && sid == 5 &&
+	    ((((addr == 0x1cc0) || (addr == 0x1cce)) && buf[0] <= 0x03) ||
+	     (((addr == 0x1cc6) || (addr == 0x1cd4)) &&
+	      (buf[0] == 0x00 || buf[0] == 0x01)) ||
+	     (addr == 0x1cc5 && (buf[0] == 0x00 || buf[0] == 0x80))))
+		return pmif_spmi_write_cmd(ctrl, opc, sid, addr, buf, len);
+
+	return -EOPNOTSUPP;
+}
+
+/* MT6685 audio XO buffer control, as used by the MT6368 codec. */
+#define MT6685_DCXO_EXTBUF5_CW0	0x079e
+
+static int mt6897_radio_spmi_write(struct spmi_controller *ctrl, u8 opc,
+				   u8 sid, u16 addr, const u8 *buf,
+				   size_t len)
+{
+	if (opc != SPMI_CMD_EXT_WRITEL)
+		return -EOPNOTSUPP;
+
+	/* The MT6368 microphone codec uses XO_BBCK5 from the MT6685. */
+	if (sid == 9 && addr == MT6685_DCXO_EXTBUF5_CW0 && len == 1)
+		return pmif_spmi_write_cmd(ctrl, opc, sid, addr, buf, len);
+
+	if (sid != 4 && sid != 5)
+		return -EOPNOTSUPP;
+
+	return pmif_spmi_write_cmd(ctrl, opc, sid, addr, buf, len);
+}
+
+/* HACK(degas): use the LK-initialized PMIF and preserve its clock selection. */
+static int mtk_spmi_firmware_probe(struct platform_device *pdev, struct pmif *arb)
+{
+	struct device *dev = &pdev->dev;
+	struct spmi_controller *ctrl;
+	struct pmif_bus *bus;
+	struct resource *res;
+	int ret;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmif");
+	if (!res || resource_size(res) < arb->data->regs[arb->chan.ch_sta] + sizeof(u32))
+		return -EINVAL;
+
+	ctrl = devm_spmi_controller_alloc(dev, sizeof(*bus));
+	if (IS_ERR(ctrl))
+		return PTR_ERR(ctrl);
+	bus = spmi_controller_get_drvdata(ctrl);
+	bus->base = devm_ioremap_resource(dev, res);
+	if (IS_ERR(bus->base))
+		return PTR_ERR(bus->base);
+	if (!(pmif_readl(arb, bus, PMIF_INIT_DONE) & BIT(0)))
+		return dev_err_probe(dev, -ENODEV, "firmware has not initialized PMIF\n");
+
+	raw_spin_lock_init(&bus->lock);
+	ctrl->read_cmd = pmif_spmi_read_cmd;
+	ctrl->write_cmd = mt6897_spmi_write;
+	if (of_property_read_bool(dev->of_node, "mediatek,degas-radio-pmic"))
+		ctrl->write_cmd = mt6897_radio_spmi_write;
+	ret = devm_spmi_controller_add(dev, ctrl);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "registered firmware-initialized PMIF SWINF%u\n", arb->data->soc_chan);
+	return 0;
+}
+
 static int mtk_spmi_irq_init(struct device_node *node,
 			     const struct pmif_data *pdata,
 			     struct pmif_bus *pbus)
@@ -789,6 +887,16 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, arb);
 
+	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
+	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
+	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
+	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
+	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
+	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
+
+	if (arb->data->firmware_swinf_only)
+		return mtk_spmi_firmware_probe(pdev, arb);
+
 	if (!arb->data->num_spmi_buses) {
 		ret = mtk_spmi_bus_probe(pdev, node, arb->data, &arb->bus[cur_bus]);
 		if (ret)
@@ -806,13 +914,6 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 		}
 	}
 
-	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
-	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
-	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
-	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
-	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
-	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
-
 	return 0;
 }
 
@@ -820,6 +921,9 @@ static void mtk_spmi_remove(struct platform_device *pdev)
 {
 	struct pmif *arb = platform_get_drvdata(pdev);
 	int i;
+
+	if (arb->data->firmware_swinf_only)
+		return;
 
 	for (i = 0; i < PMIF_MAX_BUSES; i++) {
 		struct pmif_bus *pbus = &arb->bus[i];
@@ -838,6 +942,9 @@ static const struct of_device_id mtk_spmi_match_table[] = {
 	{
 		.compatible = "mediatek,mt6873-spmi",
 		.data = &mt6873_pmif_arb,
+	}, {
+		.compatible = "mediatek,mt6897-spmi",
+		.data = &mt6897_pmif_arb,
 	}, {
 		.compatible = "mediatek,mt8195-spmi",
 		.data = &mt8195_pmif_arb,

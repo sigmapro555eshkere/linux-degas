@@ -74,6 +74,11 @@ libfdt-deps			:= fdt_rw.c fdt_ro.c fdt_wip.c fdt.c \
 
 lib-$(CONFIG_EFI_PARAMS_FROM_FDT) += fdt.o \
 				     $(patsubst %.c,lib-%.o,$(libfdt-deps))
+lib-$(CONFIG_EFI_DEGAS_GPU_TEST) += degas-gpu-fdt.o lib-fdt_overlay.o
+lib-$(CONFIG_EFI_DEGAS_WIFI_TEST) += degas-wifi.dtbo.o
+lib-$(CONFIG_EFI_DEGAS_MODEM_TEST) += degas-modem.dtbo.o
+lib-$(CONFIG_EFI_DEGAS_BATTERY) += degas-battery.dtbo.o
+lib-$(CONFIG_EFI_DEGAS_AUDIO) += degas-audio.dtbo.o
 
 $(obj)/lib-%.o: $(srctree)/lib/%.c FORCE
 	$(call if_changed_rule,cc_o_c)

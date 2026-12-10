@@ -12,6 +12,15 @@ menuconfig INPUT_TOUCHSCREEN
 
 if INPUT_TOUCHSCREEN
 
+config TOUCHSCREEN_DEGAS_FT3683
+	bool "Xiaomi 14T (degas) FT3683 bring-up"
+	depends on ARM64 && OF && !SPI && !SUSPEND
+	depends on SPMI_MTK_PMIF=y
+	select CRC_CCITT
+	help
+	  Enable the board-specific FIFO transport and single-touch input
+	  for the FocalTech FT3683 fitted to Xiaomi 14T devices.
+
 config TOUCHSCREEN_88PM860X
 	tristate "Marvell 88PM860x touchscreen"
 	depends on MFD_88PM860X

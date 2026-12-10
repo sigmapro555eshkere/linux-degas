@@ -1069,15 +1069,24 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
-	err = mtk_build_eint(hw, pdev);
-	if (err)
-		dev_warn(&pdev->dev,
-			 "Failed to add EINT, but pinctrl still can work\n");
+	if (!hw->soc->eint_init) {
+		err = mtk_build_eint(hw, pdev);
+		if (err)
+			dev_warn(dev, "Failed to add EINT, but pinctrl still can work\n");
+	}
 
 	/* Build gpiochip should be after pinctrl_enable is done */
 	err = mtk_build_gpiochip(hw);
 	if (err)
 		return dev_err_probe(dev, err, "Failed to add gpio_chip\n");
+
+	/* Set up the separate EINT controller after its GPIO supplier. */
+	if (hw->soc->eint_init && hw->soc->eint_hw &&
+	    of_property_read_bool(dev->of_node, "interrupt-controller")) {
+		err = mtk_build_eint(hw, pdev);
+		if (err)
+			return dev_err_probe(dev, err, "could not initialize EINT\n");
+	}
 
 	platform_set_drvdata(pdev, hw);
 

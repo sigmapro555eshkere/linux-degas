@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+&spmi {
+	mediatek,degas-radio-pmic;
+};
+
+&{/soc/spmi@1cc04000/pmic@4} {
+	mediatek,degas-radio-pmic;
+
+	regulators {
+		compatible = "mediatek,mt6363-regulator-mt6895";
+		mediatek,degas-radio-rails = "VCN13", "VRFIO18";
+	};
+};
+
+&{/soc/spmi@1cc04000/second_pmic@5} {
+	mediatek,degas-radio-pmic;
+
+	regulators {
+		compatible = "mediatek,mt6368-regulator";
+		mediatek,degas-radio-rails = "VCN33_1", "VCN33_2", "VANT18";
+	};
+};
+
+&consys {
+	mediatek,degas-radio-pmic;
+	mt6363_vcn13-supply = <&mt6363_vcn13>;
+	mt6363_vrfio18-supply = <&mt6363_vrfio18>;
+	mt6368_vcn33_1-supply = <&mt6368_vcn33_1>;
+	mt6368_vcn33_2-supply = <&mt6368_vcn33_2>;
+	mt6368_vant18-supply = <&mt6368_vant18>;
+	mediatek,co-clock-52m;
+};

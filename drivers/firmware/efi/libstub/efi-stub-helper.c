@@ -20,6 +20,9 @@
 bool efi_nochunk;
 bool efi_nokaslr = !IS_ENABLED(CONFIG_RANDOMIZE_BASE);
 bool efi_novamap;
+#ifdef CONFIG_EFI_DEGAS_GPU_TEST
+bool efi_degas_gpu;
+#endif
 
 static bool efi_noinitrd;
 static bool efi_nosoftreserve;
@@ -92,6 +95,8 @@ efi_status_t efi_parse_options(char const *cmdline)
 		} else if (!strcmp(param, "efi") && val) {
 			efi_nochunk = parse_option_str(val, "nochunk");
 			efi_novamap |= parse_option_str(val, "novamap");
+			if (IS_ENABLED(CONFIG_EFI_DEGAS_GPU_TEST))
+				efi_degas_gpu |= parse_option_str(val, "degas_gpu");
 
 			efi_nosoftreserve = IS_ENABLED(CONFIG_EFI_SOFT_RESERVE) &&
 					    parse_option_str(val, "nosoftreserve");

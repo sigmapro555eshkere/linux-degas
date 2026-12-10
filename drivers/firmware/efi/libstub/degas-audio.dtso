@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/mt6897-clk.h>
+
+&pericfg_ao_clk {
+	compatible = "mediatek,mt6897-degas-pericfg-audio",
+		     "mediatek,mt6897-pericfg_ao", "syscon";
+};
+
+&scpsys {
+	mediatek,degas-audio-domain;
+};
+
+&afe {
+	compatible = "mediatek,mt6897-afe";
+	mediatek,topckgen = <&topckgen_clk>;
+	clocks = <&topckgen_clk CLK_TOP_AUD_INTBUS_SEL>,
+		 <&topckgen_clk CLK_TOP_AUDIO_H_SEL>,
+		 <&topckgen_clk CLK_TOP_AUD_1_SEL>,
+		 <&topckgen_clk CLK_TOP_AUD_2_SEL>,
+		 <&topckgen_clk CLK_TOP_AUD_ENGEN1_SEL>,
+		 <&topckgen_clk CLK_TOP_AUD_ENGEN2_SEL>,
+		 <&topckgen_clk CLK_TOP_APLL1>,
+		 <&topckgen_clk CLK_TOP_APLL2>,
+		 <&topckgen_clk CLK_TOP_APLL1_D2>,
+		 <&topckgen_clk CLK_TOP_APLL2_D2>,
+		 <&topckgen_clk CLK_TOP_APLL1_D4>,
+		 <&topckgen_clk CLK_TOP_APLL2_D4>,
+		 <&topckgen_clk CLK_TOP_TCK_26M_MX9>;
+	clock-names = "top_aud_intbus", "top_aud_h", "top_aud_1",
+		      "top_aud_2", "top_aud_eng1", "top_aud_eng2",
+		      "apll1", "apll2", "apll1_d2", "apll2_d2",
+		      "apll1_d4", "apll2_d4", "clk26m";
+};

@@ -11,6 +11,7 @@
 #include <linux/cleanup.h>
 #include <linux/i2c.h>
 #include <linux/firmware.h>
+#include <linux/gpio/consumer.h>
 #include <linux/bitops.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -1241,12 +1242,22 @@ static void aw88261_parse_channel_dt(struct aw88261 *aw88261)
 static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct regmap *regmap)
 {
 	struct aw_device *aw_dev;
+	struct gpio_desc *reset;
 	unsigned int chip_id;
 	int ret;
 
 	ret = devm_regulator_get_enable(&i2c->dev, "dvdd");
 	if (ret)
 		return dev_err_probe(&i2c->dev, ret, "Failed to enable dvdd supply\n");
+
+	reset = devm_gpiod_get_optional(&i2c->dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(reset))
+		return dev_err_probe(&i2c->dev, PTR_ERR(reset), "Failed to get reset GPIO\n");
+	if (reset) {
+		usleep_range(1000, 1500);
+		gpiod_set_value_cansleep(reset, 0);
+		usleep_range(2000, 2500);
+	}
 
 	/* read chip id */
 	ret = regmap_read(regmap, AW88261_ID_REG, &chip_id);

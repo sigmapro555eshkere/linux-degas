@@ -1,0 +1,991 @@
+// SPDX-License-Identifier: GPL-2.0
+//
+// mt6368.c  --  MediaTek MT6368 audio codec, the capture path for now
+//
+// Copyright (c) 2018 MediaTek Inc.
+// Author: Tina Tsai <tina.tsai@mediatek.com>
+
+#include <linux/delay.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
+#include <linux/spmi.h>
+#include <sound/soc.h>
+#include <sound/tlv.h>
+
+#include "mt6368.h"
+
+/* The 26 MHz of the codec comes from a clock buffer of the MT6685 */
+#define MT6685_DCXO_EXTBUF5_CW0		0x79e
+#define  XO_BBCK5_MODE_MASK		GENMASK(1, 0)
+#define  XO_BBCK5_EN_M			BIT(2)
+
+enum {
+	MT6368_MIC_TYPE_IDLE,
+	MT6368_MIC_TYPE_ACC,
+	MT6368_MIC_TYPE_DMIC,
+	MT6368_MIC_TYPE_DCC,
+	MT6368_MIC_TYPE_DCC_ECM_DIFF,
+	MT6368_MIC_TYPE_DCC_ECM_SINGLE,
+	MT6368_MIC_TYPE_NUM,
+};
+
+#define MT6368_MIC_INPUTS 3
+
+enum {
+	MIC_BIAS_1P7 = 0,
+	MIC_BIAS_1P8,
+	MIC_BIAS_1P9,
+	MIC_BIAS_2P0,
+	MIC_BIAS_2P1,
+	MIC_BIAS_2P5,
+	MIC_BIAS_2P6,
+	MIC_BIAS_2P7,
+};
+
+enum {
+	PGA_L_MUX_NONE,
+	PGA_L_MUX_AIN0,
+	PGA_L_MUX_AIN1,
+};
+
+enum {
+	PGA_R_MUX_NONE,
+	PGA_R_MUX_AIN2,
+	PGA_R_MUX_AIN3,
+	PGA_R_MUX_AIN0,
+};
+
+enum {
+	ADC_MUX_IDLE,
+	ADC_MUX_AIN0,
+	ADC_MUX_PREAMPLIFIER,
+	ADC_MUX_IDLE1,
+};
+
+enum {
+	SUPPLY_SEQ_CLK_BUF,
+	SUPPLY_SEQ_AUD_GLB,
+	SUPPLY_SEQ_UL_GPIO,
+	SUPPLY_SEQ_CLKSQ,
+	SUPPLY_SEQ_ADC_CLKGEN,
+	SUPPLY_SEQ_TOP_CK,
+	SUPPLY_SEQ_TOP_CK_LAST,
+	SUPPLY_SEQ_DCC_CLK,
+	SUPPLY_SEQ_MIC_BIAS,
+	SUPPLY_SEQ_AUD_TOP,
+	SUPPLY_SEQ_AUD_TOP_LAST,
+	SUPPLY_SEQ_AFE,
+	SUPPLY_SEQ_UL_PGA,
+	SUPPLY_SEQ_UL_ADC,
+	SUPPLY_SEQ_UL_MTKAIF,
+	SUPPLY_SEQ_UL_SRC,
+};
+
+struct mt6368_priv {
+	struct device *dev;
+	struct regmap *regmap;
+	struct spmi_device *dcxo;
+	struct regulator *vaud18;
+	int mtkaif_protocol;
+	/* the types of AIN0, AIN1 and of AIN2 and AIN3 */
+	unsigned int mic_type[MT6368_MIC_INPUTS];
+};
+
+static void mt6368_set_dcxo(struct mt6368_priv *priv, bool enable)
+{
+	u8 val;
+
+	if (spmi_ext_register_readl(priv->dcxo, MT6685_DCXO_EXTBUF5_CW0, &val, 1)) {
+		dev_err(priv->dev, "failed to read the clock buffer\n");
+		return;
+	}
+
+	/* Mode 0: the buffer follows EN_M */
+	val &= ~(XO_BBCK5_MODE_MASK | XO_BBCK5_EN_M);
+	if (enable)
+		val |= XO_BBCK5_EN_M;
+
+	if (spmi_ext_register_writel(priv->dcxo, MT6685_DCXO_EXTBUF5_CW0, &val, 1)) {
+		dev_err(priv->dev, "failed to write the clock buffer\n");
+		return;
+	}
+
+	if (enable)
+		usleep_range(400, 420);
+}
+
+static void mt6368_set_playback_gpio(struct mt6368_priv *priv)
+{
+	unsigned int val;
+
+	/* gpio mosi mode: clk, data and sync */
+	regmap_read(priv->regmap, MT6368_GPIO_MODE4, &val);
+	if ((val & 0x38) != 0x8) {
+		regmap_write(priv->regmap, MT6368_GPIO_MODE4_CLR, 0x38);
+		regmap_write(priv->regmap, MT6368_GPIO_MODE4_SET, 0x8);
+	}
+
+	regmap_write(priv->regmap, MT6368_GPIO_MODE5_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE5_SET, 0x9);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE6_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE6_SET, 0x9);
+}
+
+/* The data pins are boot straps, and the clock and sync stay for MTKAIF 2 */
+static void mt6368_reset_playback_gpio(struct mt6368_priv *priv)
+{
+	regmap_write(priv->regmap, MT6368_GPIO_MODE5_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE6_CLR, 0x7);
+	regmap_update_bits(priv->regmap, MT6368_GPIO_DIR1, 0x7 << 1, 0);
+}
+
+static void mt6368_set_capture_gpio(struct mt6368_priv *priv)
+{
+	regmap_write(priv->regmap, MT6368_GPIO_MODE8_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE8_SET, 0x09);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE9_CLR, 0x7);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE9_SET, 0x1);
+}
+
+/*
+ * To GPIO mode and input: the clock would leak without a capture, and the data
+ * pins are boot straps.
+ */
+static void mt6368_reset_capture_gpio(struct mt6368_priv *priv)
+{
+	regmap_write(priv->regmap, MT6368_GPIO_MODE8_CLR, 0x3f);
+	regmap_write(priv->regmap, MT6368_GPIO_MODE9_CLR, 0x7);
+	regmap_update_bits(priv->regmap, MT6368_GPIO_DIR1, 0x7 << 5, 0);
+	regmap_update_bits(priv->regmap, MT6368_GPIO_DIR2, 0x3, 0);
+}
+
+static void mt6368_set_clksq(struct mt6368_priv *priv, bool enable)
+{
+	regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON47,
+			   RG_CLKSQ_EN_MASK_SFT,
+			   (enable ? 1 : 0) << RG_CLKSQ_EN_SFT);
+}
+
+static void mt6368_set_aud_global_bias(struct mt6368_priv *priv, bool enable)
+{
+	regmap_update_bits(priv->regmap, MT6368_AUDDEC_ANA_CON26,
+			   RG_AUDGLB_PWRDN_VA32_MASK_SFT,
+			   (enable ? 0 : 1) << RG_AUDGLB_PWRDN_VA32_SFT);
+}
+
+static void mt6368_set_topck(struct mt6368_priv *priv, bool enable)
+{
+	regmap_update_bits(priv->regmap, MT6368_AUD_TOP_CKPDN_CON0,
+			   0x66, enable ? 0x0 : 0x66);
+}
+
+static void mt6368_mtkaif_tx_enable(struct mt6368_priv *priv)
+{
+	switch (priv->mtkaif_protocol) {
+	case MT6368_MTKAIF_PROTOCOL_2_CLK_P2:
+		regmap_update_bits(priv->regmap, MT6368_AFE_ADDA_MTKAIF_CFG0, 0xff, 0x10);
+		regmap_update_bits(priv->regmap, MT6368_AFE_ADDA_MTKAIF_CFG1, 0xff, 0x2);
+		/* enable the TX FIFOs of aud_pad */
+		regmap_update_bits(priv->regmap, MT6368_AFE_AUD_PAD_TOP, 0xff, 0x12);
+		regmap_update_bits(priv->regmap, MT6368_AFE_AUD_PAD_TOP, 0xff, 0x13);
+		break;
+	case MT6368_MTKAIF_PROTOCOL_2:
+		regmap_update_bits(priv->regmap, MT6368_AFE_ADDA_MTKAIF_CFG0, 0xff, 0x10);
+		regmap_update_bits(priv->regmap, MT6368_AFE_ADDA_MTKAIF_CFG1, 0xff, 0x2);
+		regmap_update_bits(priv->regmap, MT6368_AFE_AUD_PAD_TOP, 0xff, 0x11);
+		break;
+	default:
+		regmap_update_bits(priv->regmap, MT6368_AFE_ADDA_MTKAIF_CFG0, 0xff, 0x0);
+		regmap_update_bits(priv->regmap, MT6368_AFE_ADDA_MTKAIF_CFG1, 0xff, 0x0);
+		regmap_update_bits(priv->regmap, MT6368_AFE_AUD_PAD_TOP, 0xff, 0x11);
+		break;
+	}
+}
+
+static void mt6368_mtkaif_tx_disable(struct mt6368_priv *priv)
+{
+	regmap_update_bits(priv->regmap, MT6368_AFE_AUD_PAD_TOP, 0xff, 0x10);
+}
+
+int mt6368_set_mtkaif_protocol(struct snd_soc_component *cmpnt, int protocol)
+{
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	priv->mtkaif_protocol = protocol;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6368_set_mtkaif_protocol);
+
+int mt6368_mtkaif_calibration_enable(struct snd_soc_component *cmpnt)
+{
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	int ret;
+
+	ret = regulator_enable(priv->vaud18);
+	if (ret)
+		return ret;
+
+	mt6368_set_playback_gpio(priv);
+	mt6368_set_capture_gpio(priv);
+	mt6368_mtkaif_tx_enable(priv);
+
+	mt6368_set_dcxo(priv, true);
+	mt6368_set_aud_global_bias(priv, true);
+	mt6368_set_clksq(priv, true);
+	mt6368_set_topck(priv, true);
+
+	/* The data pins return what the clock pins bring */
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG1,
+			   RG_AUD_PAD_TOP_DAT_MISO2_LOOPBACK_MASK_SFT,
+			   1 << RG_AUD_PAD_TOP_DAT_MISO2_LOOPBACK_SFT);
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG0,
+			   RG_AUD_PAD_TOP_DAT_MISO_LOOPBACK_MASK_SFT,
+			   1 << RG_AUD_PAD_TOP_DAT_MISO_LOOPBACK_SFT);
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG2,
+			   RG_AUD_PAD_TOP_DAT_MISO3_LOOPBACK_MASK_SFT,
+			   1 << RG_AUD_PAD_TOP_DAT_MISO3_LOOPBACK_SFT);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6368_mtkaif_calibration_enable);
+
+void mt6368_mtkaif_calibration_disable(struct snd_soc_component *cmpnt)
+{
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG1,
+			   RG_AUD_PAD_TOP_DAT_MISO2_LOOPBACK_MASK_SFT, 0);
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG0,
+			   RG_AUD_PAD_TOP_DAT_MISO_LOOPBACK_MASK_SFT, 0);
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG2,
+			   RG_AUD_PAD_TOP_DAT_MISO3_LOOPBACK_MASK_SFT, 0);
+
+	mt6368_set_topck(priv, false);
+	mt6368_set_clksq(priv, false);
+	mt6368_set_aud_global_bias(priv, false);
+	mt6368_set_dcxo(priv, false);
+
+	mt6368_mtkaif_tx_disable(priv);
+	mt6368_reset_playback_gpio(priv);
+	mt6368_reset_capture_gpio(priv);
+
+	regulator_disable(priv->vaud18);
+}
+EXPORT_SYMBOL_GPL(mt6368_mtkaif_calibration_disable);
+
+void mt6368_set_mtkaif_calibration_phase(struct snd_soc_component *cmpnt,
+					 int phase_1, int phase_2, int phase_3)
+{
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG0,
+			   RG_AUD_PAD_TOP_PHASE_MODE_MASK_SFT,
+			   phase_1 << RG_AUD_PAD_TOP_PHASE_MODE_SFT);
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG1,
+			   RG_AUD_PAD_TOP_PHASE_MODE2_MASK_SFT,
+			   phase_2 << RG_AUD_PAD_TOP_PHASE_MODE2_SFT);
+	regmap_update_bits(priv->regmap, MT6368_AUDIO_DIG_CFG2,
+			   RG_AUD_PAD_TOP_PHASE_MODE3_MASK_SFT,
+			   phase_3 << RG_AUD_PAD_TOP_PHASE_MODE3_SFT);
+}
+EXPORT_SYMBOL_GPL(mt6368_set_mtkaif_calibration_phase);
+
+static bool mt6368_is_dcc(unsigned int type)
+{
+	return type == MT6368_MIC_TYPE_DCC ||
+	       type == MT6368_MIC_TYPE_DCC_ECM_DIFF ||
+	       type == MT6368_MIC_TYPE_DCC_ECM_SINGLE;
+}
+
+static const DECLARE_TLV_DB_SCALE(capture_tlv, 0, 600, 0);
+
+static const struct snd_kcontrol_new mt6368_snd_controls[] = {
+	/* (000) 0 dB, (001) 6 dB, (010) 12 dB, (011) 18 dB, (100) 24 dB */
+	SOC_SINGLE_TLV("PGA1 Volume", MT6368_AUDENC_ANA_CON1,
+		       RG_AUDPREAMPLGAIN_SFT, 4, 0, capture_tlv),
+	SOC_SINGLE_TLV("PGA2 Volume", MT6368_AUDENC_ANA_CON3,
+		       RG_AUDPREAMPRGAIN_SFT, 4, 0, capture_tlv),
+};
+
+static const char *const miso_mux_map[] = {
+	"UL1_CH1", "UL1_CH2", "UL2_CH1", "UL2_CH2",
+};
+
+static SOC_ENUM_SINGLE_DECL(miso0_mux_map_enum, MT6368_AFE_MTKAIF_MUX_CFG0,
+			    RG_ADDA_CH1_SEL_SFT, miso_mux_map);
+static const struct snd_kcontrol_new miso0_mux_control =
+	SOC_DAPM_ENUM("MISO_MUX Select", miso0_mux_map_enum);
+
+static SOC_ENUM_SINGLE_DECL(miso1_mux_map_enum, MT6368_AFE_MTKAIF_MUX_CFG0,
+			    RG_ADDA_CH2_SEL_SFT, miso_mux_map);
+static const struct snd_kcontrol_new miso1_mux_control =
+	SOC_DAPM_ENUM("MISO_MUX Select", miso1_mux_map_enum);
+
+static const char *const adc_left_mux_map[] = {
+	"Idle", "AIN0", "Left Preamplifier", "Idle_1",
+};
+
+static SOC_ENUM_SINGLE_DECL(adc_left_mux_map_enum, MT6368_AUDENC_ANA_CON1,
+			    RG_AUDADCLINPUTSEL_SFT, adc_left_mux_map);
+static const struct snd_kcontrol_new adc_left_mux_control =
+	SOC_DAPM_ENUM("ADC L Select", adc_left_mux_map_enum);
+
+static const char *const adc_right_mux_map[] = {
+	"Idle", "AIN0", "Right Preamplifier", "Idle_1",
+};
+
+static SOC_ENUM_SINGLE_DECL(adc_right_mux_map_enum, MT6368_AUDENC_ANA_CON3,
+			    RG_AUDADCRINPUTSEL_SFT, adc_right_mux_map);
+static const struct snd_kcontrol_new adc_right_mux_control =
+	SOC_DAPM_ENUM("ADC R Select", adc_right_mux_map_enum);
+
+static const char *const pga_l_mux_map[] = {
+	"None", "AIN0", "AIN1",
+};
+
+static SOC_ENUM_SINGLE_DECL(pga_left_mux_map_enum, MT6368_AUDENC_ANA_CON0,
+			    RG_AUDPREAMPLINPUTSEL_SFT, pga_l_mux_map);
+static const struct snd_kcontrol_new pga_left_mux_control =
+	SOC_DAPM_ENUM("PGA L Select", pga_left_mux_map_enum);
+
+static const char *const pga_r_mux_map[] = {
+	"None", "AIN2", "AIN3", "AIN0",
+};
+
+static SOC_ENUM_SINGLE_DECL(pga_right_mux_map_enum, MT6368_AUDENC_ANA_CON2,
+			    RG_AUDPREAMPRINPUTSEL_SFT, pga_r_mux_map);
+static const struct snd_kcontrol_new pga_right_mux_control =
+	SOC_DAPM_ENUM("PGA R Select", pga_right_mux_map_enum);
+
+static int mt_dcxo_event(struct snd_soc_dapm_widget *w,
+			 struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	mt6368_set_dcxo(priv, event == SND_SOC_DAPM_PRE_PMU);
+
+	return 0;
+}
+
+static int mt_delay_250_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol, int event)
+{
+	usleep_range(250, 270);
+
+	return 0;
+}
+
+static int mt_ul_gpio_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	if (event == SND_SOC_DAPM_PRE_PMU)
+		mt6368_set_capture_gpio(priv);
+	else
+		mt6368_reset_capture_gpio(priv);
+
+	return 0;
+}
+
+static int mt_mtkaif_tx_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	if (event == SND_SOC_DAPM_PRE_PMU)
+		mt6368_mtkaif_tx_enable(priv);
+	else
+		mt6368_mtkaif_tx_disable(priv);
+
+	return 0;
+}
+
+static int mt_adc_clk_gen_event(struct snd_soc_dapm_widget *w,
+				struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	switch (event) {
+	case SND_SOC_DAPM_POST_PMU:
+		/* From the clock generator: 13 MHz in, divided by 4, 6.5 MHz out */
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKRSTB_MASK_SFT,
+				   1 << RG_AUDADCCLKRSTB_SFT);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKSOURCE_MASK_SFT, 0);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKSEL_MASK_SFT, 0);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKGENMODE_MASK_SFT,
+				   1 << RG_AUDADCCLKGENMODE_SFT);
+		break;
+	case SND_SOC_DAPM_PRE_PMD:
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKSOURCE_MASK_SFT, 0);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKSEL_MASK_SFT, 0);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKGENMODE_MASK_SFT, 0);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON10,
+				   RG_AUDADCCLKRSTB_MASK_SFT, 0);
+		break;
+	}
+
+	return 0;
+}
+
+static int mt_dcc_clk_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* DCC 50 kHz clock, from the 26 MHz */
+		regmap_update_bits(priv->regmap, MT6368_AFE_DCCLK_CFG1, 0xff, 0x3);
+		regmap_update_bits(priv->regmap, MT6368_AFE_DCCLK_CFG0, 0xf7, 0x22);
+		regmap_update_bits(priv->regmap, MT6368_AFE_DCCLK_CFG0, 0xf7, 0x20);
+		regmap_update_bits(priv->regmap, MT6368_AFE_DCCLK_CFG0, 0xf7, 0x21);
+		regmap_write(priv->regmap, MT6368_AFE_DCCLK_CFG2, 0x10);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_update_bits(priv->regmap, MT6368_AFE_DCCLK_CFG1, 0xff, 0x3);
+		regmap_update_bits(priv->regmap, MT6368_AFE_DCCLK_CFG0, 0xf7, 0x20);
+		regmap_update_bits(priv->regmap, MT6368_AFE_DCCLK_CFG0, 0xf7, 0x22);
+		break;
+	}
+
+	return 0;
+}
+
+static int mt_dcc_clk_connect(struct snd_soc_dapm_widget *source,
+			      struct snd_soc_dapm_widget *sink)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(sink->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	int i;
+
+	for (i = 0; i < MT6368_MIC_INPUTS; i++)
+		if (mt6368_is_dcc(priv->mic_type[i]))
+			return 1;
+
+	return 0;
+}
+
+static int mt_mic_bias_0_event(struct snd_soc_dapm_widget *w,
+			       struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	unsigned int val;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		switch (priv->mic_type[0]) {
+		case MT6368_MIC_TYPE_DCC_ECM_DIFF:
+			val = 0x77;
+			break;
+		case MT6368_MIC_TYPE_DCC_ECM_SINGLE:
+			val = 0x11;
+			break;
+		default:
+			val = 0x00;
+			break;
+		}
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON32, 0xff, val);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON31,
+				   RG_AUDMICBIAS0VREF_MASK_SFT,
+				   MIC_BIAS_2P5 << RG_AUDMICBIAS0VREF_SFT);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON31,
+				   RG_AUDMICBIAS0LOWPEN_MASK_SFT, 0);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_write(priv->regmap, MT6368_AUDENC_ANA_CON31, 0x0);
+		regmap_write(priv->regmap, MT6368_AUDENC_ANA_CON32, 0x0);
+		break;
+	}
+
+	return 0;
+}
+
+static int mt_mic_bias_1_event(struct snd_soc_dapm_widget *w,
+			       struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	/* MICBIAS1 at 2.7 V */
+	regmap_write(priv->regmap, MT6368_AUDENC_ANA_CON33, 0x70);
+	regmap_write(priv->regmap, MT6368_AUDENC_ANA_CON34,
+		     priv->mic_type[1] == MT6368_MIC_TYPE_DCC_ECM_SINGLE ? 0x1 : 0x0);
+	regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON33,
+			   RG_AUDMICBIAS1LOWPEN_MASK_SFT, 0);
+
+	return 0;
+}
+
+static int mt_mic_bias_2_event(struct snd_soc_dapm_widget *w,
+			       struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	unsigned int val;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		switch (priv->mic_type[2]) {
+		case MT6368_MIC_TYPE_DCC_ECM_DIFF:
+			val = 0x77;
+			break;
+		case MT6368_MIC_TYPE_DCC_ECM_SINGLE:
+			val = 0x11;
+			break;
+		default:
+			val = 0x00;
+			break;
+		}
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON36, 0xff, val);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON35,
+				   RG_AUDMICBIAS2VREF_MASK_SFT,
+				   MIC_BIAS_2P5 << RG_AUDMICBIAS2VREF_SFT);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON35,
+				   RG_AUDMICBIAS2LOWPEN_MASK_SFT, 0);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_write(priv->regmap, MT6368_AUDENC_ANA_CON35, 0x0);
+		regmap_write(priv->regmap, MT6368_AUDENC_ANA_CON36, 0x0);
+		break;
+	}
+
+	return 0;
+}
+
+static unsigned int mt6368_pga_l_type(struct mt6368_priv *priv)
+{
+	unsigned int val;
+
+	regmap_read(priv->regmap, MT6368_AUDENC_ANA_CON0, &val);
+	val = (val & RG_AUDPREAMPLINPUTSEL_MASK_SFT) >> RG_AUDPREAMPLINPUTSEL_SFT;
+
+	return priv->mic_type[val == PGA_L_MUX_AIN1 ? 1 : 0];
+}
+
+static unsigned int mt6368_pga_r_type(struct mt6368_priv *priv)
+{
+	unsigned int val;
+
+	regmap_read(priv->regmap, MT6368_AUDENC_ANA_CON2, &val);
+	val = (val & RG_AUDPREAMPRINPUTSEL_MASK_SFT) >> RG_AUDPREAMPRINPUTSEL_SFT;
+
+	return priv->mic_type[val == PGA_R_MUX_AIN0 ? 0 : 2];
+}
+
+static int mt_pga_l_event(struct snd_soc_dapm_widget *w,
+			  struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		if (mt6368_is_dcc(mt6368_pga_l_type(priv)))
+			regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON0,
+					   RG_AUDPREAMPLDCPRECHARGE_MASK_SFT,
+					   1 << RG_AUDPREAMPLDCPRECHARGE_SFT);
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		if (mt6368_is_dcc(mt6368_pga_l_type(priv)))
+			regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON0,
+					   RG_AUDPREAMPLDCCEN_MASK_SFT,
+					   1 << RG_AUDPREAMPLDCCEN_SFT);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON0,
+				   RG_AUDPREAMPLDCCEN_MASK_SFT, 0);
+		break;
+	}
+
+	return 0;
+}
+
+static int mt_pga_r_event(struct snd_soc_dapm_widget *w,
+			  struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		if (mt6368_is_dcc(mt6368_pga_r_type(priv)))
+			regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON2,
+					   RG_AUDPREAMPRDCPRECHARGE_MASK_SFT,
+					   1 << RG_AUDPREAMPRDCPRECHARGE_SFT);
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		if (mt6368_is_dcc(mt6368_pga_r_type(priv)))
+			regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON2,
+					   RG_AUDPREAMPRDCCEN_MASK_SFT,
+					   1 << RG_AUDPREAMPRDCCEN_SFT);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON2,
+				   RG_AUDPREAMPRDCCEN_MASK_SFT, 0);
+		break;
+	}
+
+	return 0;
+}
+
+static int mt_adc_l_event(struct snd_soc_dapm_widget *w,
+			  struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	unsigned int rc;
+
+	usleep_range(500, 520);
+
+	/* A failed RC calibration reads all zeros or ones: run it again */
+	regmap_read(priv->regmap, MT6368_AUDENC_ANA_CON21, &rc);
+	if (rc == 0x0 || rc == 0x1f) {
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON1,
+				   RG_AUDADCLPWRUP_MASK_SFT, 0);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON1,
+				   RG_AUDADCLPWRUP_MASK_SFT,
+				   1 << RG_AUDADCLPWRUP_SFT);
+	}
+
+	usleep_range(600, 640);
+
+	regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON0,
+			   RG_AUDPREAMPLDCPRECHARGE_MASK_SFT, 0);
+
+	return 0;
+}
+
+static int mt_adc_r_event(struct snd_soc_dapm_widget *w,
+			  struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	unsigned int rc;
+
+	usleep_range(500, 520);
+
+	regmap_read(priv->regmap, MT6368_AUDENC_ANA_CON22, &rc);
+	if (rc == 0x0 || rc == 0x1f) {
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON3,
+				   RG_AUDADCRPWRUP_MASK_SFT, 0);
+		regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON3,
+				   RG_AUDADCRPWRUP_MASK_SFT,
+				   1 << RG_AUDADCRPWRUP_SFT);
+	}
+
+	usleep_range(600, 640);
+
+	regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON2,
+			   RG_AUDPREAMPRDCPRECHARGE_MASK_SFT, 0);
+
+	return 0;
+}
+
+static const struct snd_soc_dapm_widget mt6368_dapm_widgets[] = {
+	SND_SOC_DAPM_SUPPLY_S("CLK_BUF", SUPPLY_SEQ_CLK_BUF, SND_SOC_NOPM, 0, 0,
+			      mt_dcxo_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_REGULATOR_SUPPLY("vaud18", 0, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDGLB", SUPPLY_SEQ_AUD_GLB,
+			      MT6368_AUDDEC_ANA_CON26,
+			      RG_AUDGLB_PWRDN_VA32_SFT, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("CLKSQ Audio", SUPPLY_SEQ_CLKSQ,
+			      MT6368_AUDENC_ANA_CON47, RG_CLKSQ_EN_SFT, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUD_CK", SUPPLY_SEQ_TOP_CK_LAST,
+			      MT6368_AUD_TOP_CKPDN_CON0, RG_AUD_CK_PDN_SFT, 1,
+			      mt_delay_250_event,
+			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY_S("AUDIF_CK", SUPPLY_SEQ_TOP_CK,
+			      MT6368_AUD_TOP_CKPDN_CON0, RG_AUDIF_CK_PDN_SFT, 1,
+			      NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_AFE_CTL", SUPPLY_SEQ_AUD_TOP_LAST,
+			      MT6368_AUDIO_TOP_CON0, PDN_AFE_CTL_SFT, 1,
+			      mt_delay_250_event,
+			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_ADC_CTL", SUPPLY_SEQ_AUD_TOP,
+			      MT6368_AUDIO_TOP_CON0, PDN_ADC_CTL_SFT, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_PWR_CLK", SUPPLY_SEQ_AUD_TOP,
+			      MT6368_AUDIO_TOP_CON0, PWR_CLK_DIS_CTL_SFT, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AUDIO_TOP_PDN_RESERVED", SUPPLY_SEQ_AUD_TOP,
+			      MT6368_AUDIO_TOP_CON0, PDN_AFE_DL_PREDIST_CTL_SFT, 1,
+			      NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("AFE_ON", SUPPLY_SEQ_AFE, MT6368_AFE_UL_DL_CON0,
+			      AFE_ON_SFT, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("UL_GPIO", SUPPLY_SEQ_UL_GPIO, SND_SOC_NOPM, 0, 0,
+			      mt_ul_gpio_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("ADC_CLKGEN", SUPPLY_SEQ_ADC_CLKGEN, SND_SOC_NOPM, 0, 0,
+			      mt_adc_clk_gen_event,
+			      SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SUPPLY_S("DCC_CLK", SUPPLY_SEQ_DCC_CLK, SND_SOC_NOPM, 0, 0,
+			      mt_dcc_clk_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY("AIFTX_Supply", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("MTKAIF_TX", SUPPLY_SEQ_UL_MTKAIF, SND_SOC_NOPM, 0, 0,
+			      mt_mtkaif_tx_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("UL_SRC", SUPPLY_SEQ_UL_SRC, MT6368_AFE_UL_SRC_CON1,
+			      UL_SRC_ON_TMP_CTL_SFT, 0, NULL, 0),
+
+	SND_SOC_DAPM_AIF_OUT("AIF1TX", "AIF1 Capture", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_MUX("MISO0_MUX", SND_SOC_NOPM, 0, 0, &miso0_mux_control),
+	SND_SOC_DAPM_MUX("MISO1_MUX", SND_SOC_NOPM, 0, 0, &miso1_mux_control),
+
+	SND_SOC_DAPM_MUX("ADC_L_Mux", SND_SOC_NOPM, 0, 0, &adc_left_mux_control),
+	SND_SOC_DAPM_MUX("ADC_R_Mux", SND_SOC_NOPM, 0, 0, &adc_right_mux_control),
+	SND_SOC_DAPM_ADC("ADC_L", NULL, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_ADC("ADC_R", NULL, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_SUPPLY_S("ADC_L_EN", SUPPLY_SEQ_UL_ADC, MT6368_AUDENC_ANA_CON1,
+			      RG_AUDADCLPWRUP_SFT, 0, mt_adc_l_event,
+			      SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_SUPPLY_S("ADC_R_EN", SUPPLY_SEQ_UL_ADC, MT6368_AUDENC_ANA_CON3,
+			      RG_AUDADCRPWRUP_SFT, 0, mt_adc_r_event,
+			      SND_SOC_DAPM_POST_PMU),
+
+	SND_SOC_DAPM_MUX("PGA_L_Mux", SND_SOC_NOPM, 0, 0, &pga_left_mux_control),
+	SND_SOC_DAPM_MUX("PGA_R_Mux", SND_SOC_NOPM, 0, 0, &pga_right_mux_control),
+	SND_SOC_DAPM_PGA("PGA_L", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_PGA("PGA_R", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("PGA_L_EN", SUPPLY_SEQ_UL_PGA, MT6368_AUDENC_ANA_CON0,
+			      RG_AUDPREAMPLON_SFT, 0, mt_pga_l_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("PGA_R_EN", SUPPLY_SEQ_UL_PGA, MT6368_AUDENC_ANA_CON2,
+			      RG_AUDPREAMPRON_SFT, 0, mt_pga_r_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
+
+	SND_SOC_DAPM_INPUT("AIN0"),
+	SND_SOC_DAPM_INPUT("AIN1"),
+	SND_SOC_DAPM_INPUT("AIN2"),
+	SND_SOC_DAPM_INPUT("AIN3"),
+
+	SND_SOC_DAPM_SUPPLY_S("MIC_BIAS_0", SUPPLY_SEQ_MIC_BIAS,
+			      MT6368_AUDENC_ANA_CON31, RG_AUDPWDBMICBIAS0_SFT, 0,
+			      mt_mic_bias_0_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY_S("MIC_BIAS_1", SUPPLY_SEQ_MIC_BIAS,
+			      MT6368_AUDENC_ANA_CON33, RG_AUDPWDBMICBIAS1_SFT, 0,
+			      mt_mic_bias_1_event, SND_SOC_DAPM_PRE_PMU),
+	SND_SOC_DAPM_SUPPLY_S("MIC_BIAS_2", SUPPLY_SEQ_MIC_BIAS,
+			      MT6368_AUDENC_ANA_CON35, RG_AUDPWDBMICBIAS2_SFT, 0,
+			      mt_mic_bias_2_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+};
+
+static const struct snd_soc_dapm_route mt6368_dapm_routes[] = {
+	{"AIFTX_Supply", NULL, "CLK_BUF"},
+	{"AIFTX_Supply", NULL, "vaud18"},
+	{"AIFTX_Supply", NULL, "AUDGLB"},
+	{"AIFTX_Supply", NULL, "CLKSQ Audio"},
+	{"AIFTX_Supply", NULL, "AUD_CK"},
+	{"AIFTX_Supply", NULL, "AUDIF_CK"},
+	{"AIFTX_Supply", NULL, "AUDIO_TOP_AFE_CTL"},
+	{"AIFTX_Supply", NULL, "AUDIO_TOP_PWR_CLK"},
+	{"AIFTX_Supply", NULL, "AUDIO_TOP_PDN_RESERVED"},
+	{"AIFTX_Supply", NULL, "AUDIO_TOP_ADC_CTL"},
+	{"AIFTX_Supply", NULL, "AFE_ON"},
+
+	{"AIF1TX", NULL, "MISO0_MUX"},
+	{"AIF1TX", NULL, "MISO1_MUX"},
+	{"AIF1TX", NULL, "AIFTX_Supply"},
+	{"AIF1TX", NULL, "MTKAIF_TX"},
+	{"AIF1TX", NULL, "UL_GPIO"},
+	{"AIF1TX", NULL, "UL_SRC"},
+
+	{"MISO0_MUX", "UL1_CH1", "ADC_L"},
+	{"MISO0_MUX", "UL1_CH2", "ADC_R"},
+	{"MISO1_MUX", "UL1_CH1", "ADC_L"},
+	{"MISO1_MUX", "UL1_CH2", "ADC_R"},
+
+	{"ADC_L", NULL, "ADC_L_Mux"},
+	{"ADC_L", NULL, "ADC_CLKGEN"},
+	{"ADC_L", NULL, "ADC_L_EN"},
+	{"ADC_R", NULL, "ADC_R_Mux"},
+	{"ADC_R", NULL, "ADC_CLKGEN"},
+	{"ADC_R", NULL, "ADC_R_EN"},
+	/* The vendor powers the left ADC along with the right one */
+	{"ADC_R", NULL, "ADC_L_EN"},
+
+	{"ADC_L_Mux", "Left Preamplifier", "PGA_L"},
+	{"ADC_R_Mux", "Right Preamplifier", "PGA_R"},
+
+	{"PGA_L", NULL, "PGA_L_Mux"},
+	{"PGA_L", NULL, "PGA_L_EN"},
+	{"PGA_R", NULL, "PGA_R_Mux"},
+	{"PGA_R", NULL, "PGA_R_EN"},
+	{"PGA_L", NULL, "DCC_CLK", mt_dcc_clk_connect},
+	{"PGA_R", NULL, "DCC_CLK", mt_dcc_clk_connect},
+
+	{"PGA_L_Mux", "AIN0", "AIN0"},
+	{"PGA_L_Mux", "AIN1", "AIN1"},
+	{"PGA_R_Mux", "AIN0", "AIN0"},
+	{"PGA_R_Mux", "AIN2", "AIN2"},
+	{"PGA_R_Mux", "AIN3", "AIN3"},
+
+	{"AIN0", NULL, "MIC_BIAS_0"},
+	{"AIN1", NULL, "MIC_BIAS_1"},
+	{"AIN2", NULL, "MIC_BIAS_0"},
+	{"AIN2", NULL, "MIC_BIAS_2"},
+	{"AIN3", NULL, "MIC_BIAS_2"},
+};
+
+#define MT6368_CODEC_RATES (SNDRV_PCM_RATE_8000_48000 | SNDRV_PCM_RATE_96000 | \
+			    SNDRV_PCM_RATE_192000)
+#define MT6368_CODEC_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | \
+			      SNDRV_PCM_FMTBIT_S32_LE)
+
+static struct snd_soc_dai_driver mt6368_dai_driver[] = {
+	{
+		.name = "mt6368-snd-codec-aif1",
+		.capture = {
+			.stream_name = "AIF1 Capture",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = MT6368_CODEC_RATES,
+			.formats = MT6368_CODEC_FORMATS,
+		},
+	},
+};
+
+static int mt6368_codec_probe(struct snd_soc_component *cmpnt)
+{
+	struct mt6368_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+
+	snd_soc_component_init_regmap(cmpnt, priv->regmap);
+
+	mt6368_set_dcxo(priv, true);
+
+	/* The audio clock comes from the internal DCXO */
+	regmap_update_bits(priv->regmap, MT6368_AUDENC_ANA_CON47,
+			   RG_CLKSQ_IN_SEL_TEST_MASK_SFT, 0);
+
+	/* The uplink takes analog microphones */
+	regmap_update_bits(priv->regmap, MT6368_AFE_UL_SRC_CON1,
+			   UL_SDM_3_LEVEL_CTL_MASK_SFT, 0);
+
+	/* Schmitt trigger and 4 mA for the pads of the link */
+	regmap_update_bits(priv->regmap, MT6368_SMT_CON2, 0xff, 0xfc);
+	regmap_update_bits(priv->regmap, MT6368_SMT_CON3, 0xf, 0xf);
+	regmap_update_bits(priv->regmap, MT6368_DRV_CON3, 0xff, 0x88);
+	regmap_update_bits(priv->regmap, MT6368_DRV_CON4, 0xff, 0x88);
+	regmap_update_bits(priv->regmap, MT6368_DRV_CON5, 0xff, 0x88);
+	regmap_update_bits(priv->regmap, MT6368_DRV_CON6, 0xff, 0x88);
+	regmap_update_bits(priv->regmap, MT6368_DRV_CON7, 0xff, 0x88);
+
+	mt6368_reset_playback_gpio(priv);
+	mt6368_reset_capture_gpio(priv);
+
+	mt6368_set_dcxo(priv, false);
+
+	return 0;
+}
+
+static void mt6368_codec_remove(struct snd_soc_component *cmpnt)
+{
+	cmpnt->regmap = NULL;
+}
+
+static const struct snd_soc_component_driver mt6368_soc_component_driver = {
+	.name = "mt6368-sound",
+	.probe = mt6368_codec_probe,
+	.remove = mt6368_codec_remove,
+	.controls = mt6368_snd_controls,
+	.num_controls = ARRAY_SIZE(mt6368_snd_controls),
+	.dapm_widgets = mt6368_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(mt6368_dapm_widgets),
+	.dapm_routes = mt6368_dapm_routes,
+	.num_dapm_routes = ARRAY_SIZE(mt6368_dapm_routes),
+	.endianness = 1,
+};
+
+static void mt6368_put_dcxo(void *data)
+{
+	put_device(data);
+}
+
+static int mt6368_platform_driver_probe(struct platform_device *pdev)
+{
+	static const char *const mic_types[MT6368_MIC_INPUTS] = {
+		"mediatek,mic-type-0", "mediatek,mic-type-1", "mediatek,mic-type-2",
+	};
+	struct device *dev = &pdev->dev;
+	struct device_node *np;
+	struct mt6368_priv *priv;
+	int i, ret;
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	priv->dev = dev;
+	dev_set_drvdata(dev, priv);
+
+	priv->regmap = dev_get_regmap(dev->parent, NULL);
+	if (!priv->regmap)
+		return dev_err_probe(dev, -EPROBE_DEFER, "no regmap\n");
+
+	priv->vaud18 = devm_regulator_get(dev, "vaud18");
+	if (IS_ERR(priv->vaud18))
+		return dev_err_probe(dev, PTR_ERR(priv->vaud18), "no vaud18\n");
+
+	np = of_parse_phandle(dev->of_node, "mediatek,dcxo", 0);
+	if (!np)
+		return dev_err_probe(dev, -EINVAL, "no mediatek,dcxo\n");
+
+	priv->dcxo = spmi_find_device_by_of_node(np);
+	of_node_put(np);
+	if (!priv->dcxo)
+		return dev_err_probe(dev, -EPROBE_DEFER, "no DCXO device\n");
+
+	ret = devm_add_action_or_reset(dev, mt6368_put_dcxo, &priv->dcxo->dev);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < MT6368_MIC_INPUTS; i++) {
+		priv->mic_type[i] = MT6368_MIC_TYPE_DCC;
+		of_property_read_u32(dev->of_node, mic_types[i], &priv->mic_type[i]);
+		if (priv->mic_type[i] >= MT6368_MIC_TYPE_NUM)
+			return dev_err_probe(dev, -EINVAL, "bad %s\n", mic_types[i]);
+	}
+
+	return devm_snd_soc_register_component(dev, &mt6368_soc_component_driver,
+					       mt6368_dai_driver,
+					       ARRAY_SIZE(mt6368_dai_driver));
+}
+
+static const struct of_device_id mt6368_of_match[] = {
+	{ .compatible = "mediatek,mt6368-sound" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, mt6368_of_match);
+
+static struct platform_driver mt6368_platform_driver = {
+	.driver = {
+		.name = "mt6368-sound",
+		.of_match_table = mt6368_of_match,
+	},
+	.probe = mt6368_platform_driver_probe,
+};
+module_platform_driver(mt6368_platform_driver);
+
+MODULE_DESCRIPTION("MediaTek MT6368 audio codec driver");
+MODULE_LICENSE("GPL");

@@ -36,6 +36,7 @@
 #define AW86927_SYSINTM_FF_AEM			BIT(4)
 #define AW86927_SYSINTM_FF_AFM			BIT(3)
 #define AW86927_SYSINTM_DONEM			BIT(0)
+#define AW86927_SYSINTM_MASK_ALL			GENMASK(7, 0)
 
 #define AW86927_PLAYCFG1_REG			0x06
 #define AW86927_PLAYCFG1_BST_MODE_MASK		GENMASK(7, 7)
@@ -339,17 +340,17 @@ static int aw86927_haptics_play(struct input_dev *dev, void *data, struct ff_eff
 		level = effect->u.rumble.weak_magnitude;
 
 	/* If level does not change, don't restart playback */
-	if (haptics->level == level)
+	if (READ_ONCE(haptics->level) == level)
 		return 0;
 
-	haptics->level = level;
+	WRITE_ONCE(haptics->level, level);
 
 	schedule_work(&haptics->play_work);
 
 	return 0;
 }
 
-static int aw86927_play_sine(struct aw86927_data *haptics)
+static int aw86927_play_sine(struct aw86927_data *haptics, u16 level)
 {
 	int err;
 
@@ -390,7 +391,7 @@ static int aw86927_play_sine(struct aw86927_data *haptics)
 	if (err)
 		return err;
 
-	err = regmap_write(haptics->regmap, AW86927_PLAYCFG2_REG, haptics->level * 0x80 / 0xffff);
+	err = regmap_write(haptics->regmap, AW86927_PLAYCFG2_REG, level * 0x80 / 0xffff);
 	if (err)
 		return err;
 
@@ -409,6 +410,7 @@ static void aw86927_close(struct input_dev *input)
 	int err;
 
 	cancel_work_sync(&haptics->play_work);
+	WRITE_ONCE(haptics->level, 0);
 
 	err = aw86927_stop(haptics);
 	if (err)
@@ -420,10 +422,11 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 	struct aw86927_data *haptics =
 		container_of(work, struct aw86927_data, play_work);
 	struct device *dev = &haptics->client->dev;
+	u16 level = READ_ONCE(haptics->level);
 	int err;
 
-	if (haptics->level)
-		err = aw86927_play_sine(haptics);
+	if (level)
+		err = aw86927_play_sine(haptics, level);
 	else
 		err = aw86927_stop(haptics);
 
@@ -624,6 +627,8 @@ static int aw86927_ram_init(struct aw86927_data *haptics)
 				 AW86927_SYSCTRL3_EN_RAMINIT_MASK,
 				 FIELD_PREP(AW86927_SYSCTRL3_EN_RAMINIT_MASK,
 					    AW86927_SYSCTRL3_EN_RAMINIT_ON));
+	if (err)
+		return err;
 
 	/* AW86938 wants a 1ms delay here */
 	usleep_range(1000, 1500);
@@ -734,6 +739,36 @@ static irqreturn_t aw86927_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static int aw86927_irq_init(struct aw86927_data *haptics)
+{
+	int irq = haptics->client->irq;
+	int err;
+
+	/* Playback is timed by the input FF core and does not need an IRQ. */
+	if (!irq)
+		return regmap_write(haptics->regmap, AW86927_SYSINTM_REG,
+				    AW86927_SYSINTM_MASK_ALL);
+
+	err = regmap_write(haptics->regmap, AW86927_SYSCTRL4_REG,
+			   FIELD_PREP(AW86927_SYSCTRL4_INT_MODE_MASK,
+				      AW86927_SYSCTRL4_INT_MODE_EDGE) |
+			   FIELD_PREP(AW86927_SYSCTRL4_INT_EDGE_MODE_MASK,
+				      AW86927_SYSCTRL4_INT_EDGE_MODE_POS));
+	if (err)
+		return err;
+
+	err = regmap_write(haptics->regmap, AW86927_SYSINTM_REG,
+			   AW86927_SYSINTM_BST_OVPM |
+			   AW86927_SYSINTM_FF_AEM |
+			   AW86927_SYSINTM_FF_AFM |
+			   AW86927_SYSINTM_DONEM);
+	if (err)
+		return err;
+
+	return devm_request_threaded_irq(haptics->dev, irq, NULL,
+					 aw86927_irq, IRQF_ONESHOT, NULL, haptics);
+}
+
 static int aw86927_detect(struct aw86927_data *haptics)
 {
 	__be16 read_buf;
@@ -784,13 +819,17 @@ static int aw86927_probe(struct i2c_client *client)
 	if (!haptics->input_dev)
 		return -ENOMEM;
 
-	haptics->reset_gpio = devm_gpiod_get(haptics->dev, "reset", GPIOD_OUT_HIGH);
+	haptics->reset_gpio = devm_gpiod_get_optional(haptics->dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(haptics->reset_gpio))
 		return dev_err_probe(haptics->dev, PTR_ERR(haptics->reset_gpio),
 				     "Failed to get reset gpio\n");
 
-	/* Hardware reset */
-	aw86927_hw_reset(haptics);
+	if (haptics->reset_gpio)
+		aw86927_hw_reset(haptics);
+
+	err = aw86927_detect(haptics);
+	if (err)
+		return err;
 
 	/* Software reset */
 	err = regmap_write(haptics->regmap, AW86927_RSTCFG_REG, AW86927_RSTCFG_SOFTRST);
@@ -800,31 +839,9 @@ static int aw86927_probe(struct i2c_client *client)
 	/* Wait ~3ms until I2C is accessible */
 	usleep_range(3000, 3500);
 
-	err = aw86927_detect(haptics);
+	err = aw86927_irq_init(haptics);
 	if (err)
-		return dev_err_probe(haptics->dev, err, "Failed to find chip\n");
-
-	/* IRQ config */
-	err = regmap_write(haptics->regmap, AW86927_SYSCTRL4_REG,
-			   FIELD_PREP(AW86927_SYSCTRL4_INT_MODE_MASK,
-				      AW86927_SYSCTRL4_INT_MODE_EDGE) |
-				FIELD_PREP(AW86927_SYSCTRL4_INT_EDGE_MODE_MASK,
-					   AW86927_SYSCTRL4_INT_EDGE_MODE_POS));
-	if (err)
-		return dev_err_probe(haptics->dev, err, "Failed to configure interrupt modes\n");
-
-	err = regmap_write(haptics->regmap, AW86927_SYSINTM_REG,
-			   AW86927_SYSINTM_BST_OVPM |
-				AW86927_SYSINTM_FF_AEM |
-				AW86927_SYSINTM_FF_AFM |
-				AW86927_SYSINTM_DONEM);
-	if (err)
-		return dev_err_probe(haptics->dev, err, "Failed to configure interrupt masks\n");
-
-	err = devm_request_threaded_irq(haptics->dev, client->irq, NULL,
-					aw86927_irq, IRQF_ONESHOT, NULL, haptics);
-	if (err)
-		return dev_err_probe(haptics->dev, err, "Failed to request threaded irq\n");
+		return dev_err_probe(haptics->dev, err, "Failed to configure interrupts\n");
 
 	INIT_WORK(&haptics->play_work, aw86927_haptics_play_work);
 

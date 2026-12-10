@@ -50,6 +50,19 @@ config AD525X_DPOT_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called ad525x_dpot-spi.
 
+config DEGAS_DISP
+	bool "Degas display DSI flush (Xiaomi 14T, MT6897)"
+	depends on ARM64 && OF
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Repeats the DSI "poke" that the degas UEFI firmware performs to push a
+	  frame from the framebuffer to the command-mode panel.  This is not a
+	  DRM driver: it does not program timings, touch the PHY or offer
+	  modeset.  It exists to answer whether the framebuffer -> DSI -> panel
+	  chain is still alive after Linux takes over from the firmware.
+
+	  Say N unless you are working on MT6897 display bring-up on degas.
+
 config DUMMY_IRQ
 	tristate "Dummy IRQ handler"
 	help
@@ -586,4 +599,7 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+source "drivers/misc/mediatek/connectivity/Kconfig"
+source "drivers/misc/mediatek/ccci_util/Kconfig"
+source "drivers/misc/mediatek/eccci/Kconfig"
 endmenu

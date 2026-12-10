@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/aperture.h>
+#include <linux/degas-disp.h>
 #include <linux/efi.h>
 #include <linux/limits.h>
 #include <linux/platform_device.h>
@@ -89,6 +90,8 @@ out:
 
 struct efidrm_device {
 	struct drm_sysfb_device sysfb;
+	bool degas_scanout;
+	bool degas_refresh_modes;
 
 	/* modesetting */
 	u32 formats[DRM_SYSFB_PLANE_NFORMATS(1)];
@@ -106,8 +109,53 @@ static const u64 efidrm_primary_plane_format_modifiers[] = {
 	DRM_SYSFB_PLANE_FORMAT_MODIFIERS,
 };
 
+/* Stock n12a_modes[] from panel-xiaomi-n12a-data.h in nyx. */
+static const struct drm_display_mode efidrm_degas_modes[] = {
+	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+		   273139, 1220, 1628, 1630, 1634, 0, 2712, 2766, 2776, 2786, 0, 0) },
+	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
+		   347526, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
+	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
+		   463368, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
+	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
+		   556041, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
+};
+
+static void efidrm_flush_degas(struct drm_device *dev, unsigned int hz)
+{
+	struct efidrm_device *efi = container_of(dev, struct efidrm_device, sysfb.dev);
+	int ret;
+
+	if (!efi->degas_scanout)
+		return;
+
+	ret = degas_disp_flush(hz);
+	if (ret)
+		dev_warn_ratelimited(dev->dev, "Degas panel update (%u Hz): %d\n", hz, ret);
+}
+
+static void efidrm_plane_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, plane_state->crtc);
+
+	drm_sysfb_plane_helper_atomic_update(plane, state);
+	efidrm_flush_degas(plane->dev, drm_mode_vrefresh(&crtc_state->mode));
+}
+
+static void efidrm_plane_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	drm_sysfb_plane_helper_atomic_disable(plane, state);
+	efidrm_flush_degas(plane->dev, 0);
+}
+
 static const struct drm_plane_helper_funcs efidrm_primary_plane_helper_funcs = {
-	DRM_SYSFB_PLANE_HELPER_FUNCS,
+	.begin_fb_access = drm_sysfb_plane_helper_begin_fb_access,
+	.end_fb_access = drm_gem_end_shadow_fb_access,
+	.atomic_check = drm_sysfb_plane_helper_atomic_check,
+	.atomic_update = efidrm_plane_update,
+	.atomic_disable = efidrm_plane_disable,
+	.get_scanout_buffer = drm_sysfb_plane_helper_get_scanout_buffer,
 };
 
 static const struct drm_plane_funcs efidrm_primary_plane_funcs = {
@@ -115,8 +163,25 @@ static const struct drm_plane_funcs efidrm_primary_plane_funcs = {
 	.destroy = drm_plane_cleanup,
 };
 
+static enum drm_mode_status efidrm_mode_valid(struct drm_crtc *crtc,
+					      const struct drm_display_mode *mode)
+{
+	struct efidrm_device *efi = container_of(crtc, struct efidrm_device, crtc);
+	unsigned int i;
+
+	if (!efi->degas_refresh_modes)
+		return drm_sysfb_crtc_helper_mode_valid(crtc, mode);
+
+	for (i = 0; i < ARRAY_SIZE(efidrm_degas_modes); i++)
+		if (drm_mode_equal(mode, &efidrm_degas_modes[i]))
+			return MODE_OK;
+
+	return MODE_BAD;
+}
+
 static const struct drm_crtc_helper_funcs efidrm_crtc_helper_funcs = {
-	DRM_SYSFB_CRTC_HELPER_FUNCS,
+	.mode_valid = efidrm_mode_valid,
+	.atomic_check = drm_sysfb_crtc_helper_atomic_check,
 };
 
 static const struct drm_crtc_funcs efidrm_crtc_funcs = {
@@ -128,8 +193,29 @@ static const struct drm_encoder_funcs efidrm_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
+static int efidrm_get_modes(struct drm_connector *connector)
+{
+	struct efidrm_device *efi = container_of(connector, struct efidrm_device, connector);
+	unsigned int i;
+
+	if (!efi->degas_refresh_modes)
+		return drm_sysfb_connector_helper_get_modes(connector);
+
+	connector->display_info.width_mm = 71;
+	connector->display_info.height_mm = 153;
+	for (i = 0; i < ARRAY_SIZE(efidrm_degas_modes); i++) {
+		struct drm_display_mode *mode;
+
+		mode = drm_mode_duplicate(connector->dev, &efidrm_degas_modes[i]);
+		if (!mode)
+			break;
+		drm_mode_probed_add(connector, mode);
+	}
+	return i;
+}
+
 static const struct drm_connector_helper_funcs efidrm_connector_helper_funcs = {
-	DRM_SYSFB_CONNECTOR_HELPER_FUNCS,
+	.get_modes = efidrm_get_modes,
 };
 
 static const struct drm_connector_funcs efidrm_connector_funcs = {
@@ -221,6 +307,18 @@ static struct efidrm_device *efidrm_device_create(struct drm_driver *drv,
 	sysfb->fb_format = format;
 	sysfb->fb_pitch = stride;
 
+	/* HACK(degas): borrow the firmware scanout and reuse the DSI refresh. */
+	efi->degas_scanout = degas_disp_matches(res->start, width, height, stride);
+	if (efi->degas_scanout) {
+		void *screen_base = degas_disp_scanout();
+
+		if (!screen_base)
+			return ERR_PTR(-EPROBE_DEFER);
+
+		iosys_map_set_vaddr(&sysfb->fb_addr, screen_base);
+		efi->degas_refresh_modes = degas_disp_has_refresh_modes();
+	}
+
 	/*
 	 * Memory management
 	 */
@@ -244,8 +342,10 @@ static struct efidrm_device *efidrm_device_create(struct drm_driver *drv,
 		mem = res;
 	}
 
-	mem_flags = efidrm_get_mem_flags(dev, res->start, vsize);
+	if (efi->degas_scanout)
+		goto modeset;
 
+	mem_flags = efidrm_get_mem_flags(dev, res->start, vsize);
 	if (mem_flags & EFI_MEMORY_WC) {
 		void __iomem *screen_base = devm_ioremap_wc(&pdev->dev, mem->start,
 							    resource_size(mem));
@@ -279,6 +379,7 @@ static struct efidrm_device *efidrm_device_create(struct drm_driver *drv,
 		return ERR_PTR(-EINVAL);
 	}
 
+modeset:
 	/*
 	 * Modesetting
 	 */

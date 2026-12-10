@@ -75,6 +75,7 @@ struct mtk_gpueb_mbox_chan_desc {
 };
 
 struct mtk_gpueb_mbox_variant {
+	bool firmware_clock;
 	const u8 num_channels;
 	const struct mtk_gpueb_mbox_chan_desc channels[] __counted_by(num_channels);
 };
@@ -116,8 +117,8 @@ static irqreturn_t mtk_gpueb_mbox_thread(int irq, void *data)
 
 		mtk_gpueb_mbox_read_rx(buf, ch);
 		writel(BIT(ch->num), ch->ebm->mbox_ctl + GPUEB_MBOX_CTL_IRQ_CLR);
+		atomic_cmpxchg(&ch->rx_status, GPUEB_MBOX_FULL, 0);
 		mbox_chan_received_data(&ch->ebm->mbox.chans[ch->num], buf);
-		atomic_set(&ch->rx_status, 0);
 		return IRQ_HANDLED;
 	}
 
@@ -224,10 +225,12 @@ static int mtk_gpueb_mbox_probe(struct platform_device *pdev)
 	if (ebm->irq < 0)
 		return ebm->irq;
 
-	ebm->clk = devm_clk_get_prepared(ebm->dev, NULL);
-	if (IS_ERR(ebm->clk))
-		return dev_err_probe(ebm->dev, PTR_ERR(ebm->clk),
-				     "Failed to get 'eb' clock\n");
+	if (!ebm->v->firmware_clock) {
+		ebm->clk = devm_clk_get_prepared(ebm->dev, NULL);
+		if (IS_ERR(ebm->clk))
+			return dev_err_probe(ebm->dev, PTR_ERR(ebm->clk),
+					     "Failed to get 'eb' clock\n");
+	}
 
 	ebm->mbox_mmio = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(ebm->mbox_mmio))
@@ -281,6 +284,24 @@ static int mtk_gpueb_mbox_probe(struct platform_device *pdev)
 	return devm_mbox_controller_register(ebm->dev, &ebm->mbox);
 }
 
+static const struct mtk_gpueb_mbox_variant mtk_gpueb_mbox_mt6897 = {
+	.firmware_clock = true,
+	.num_channels = 11,
+	.channels = {
+		{ "fast-dvfs-event", 0, 0x0000, 16, 0x00d8, 16 },
+		{ "gpufreq",         1, 0x0010, 32, 0x00e8, 32 },
+		{ "sleep",           2, 0x0030, 12, 0x0108,  4 },
+		{ "timer",           3, 0x003c, 24, 0x010c,  4 },
+		{ "fhctl",           4, 0x0054, 36, 0x0110,  4 },
+		{ "ccf",             5, 0x0078, 16, 0x0114, 16 },
+		{ "gpumpu",          6, 0x0088, 24, 0x0124,  4 },
+		{ "fast-dvfs",       7, 0x00a0, 24, 0x0128, 24 },
+		{ "ipir-c-met",      8, 0x00b8,  4, 0x0140, 16 },
+		{ "ipis-c-met",      9, 0x00bc, 16, 0x0150,  4 },
+		{ "brisket",        10, 0x00cc, 12, 0x0154, 12 },
+	},
+};
+
 static const struct mtk_gpueb_mbox_variant mtk_gpueb_mbox_mt8196 = {
 	.num_channels = 12,
 	.channels = {
@@ -300,6 +321,7 @@ static const struct mtk_gpueb_mbox_variant mtk_gpueb_mbox_mt8196 = {
 };
 
 static const struct of_device_id mtk_gpueb_mbox_of_ids[] = {
+	{ .compatible = "mediatek,mt6897-gpueb-mbox", .data = &mtk_gpueb_mbox_mt6897 },
 	{ .compatible = "mediatek,mt8196-gpueb-mbox", .data = &mtk_gpueb_mbox_mt8196 },
 	{ /* Sentinel */ }
 };

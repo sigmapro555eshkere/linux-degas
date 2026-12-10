@@ -54,4 +54,40 @@ config SPMI_MTK_PMIF
 	  This is required for communicating with Mediatek PMICs and
 	  other devices that have the SPMI interface.
 
+config SPMI_MTK_DEGAS_VRFIO18_TEST
+	bool "Xiaomi 14T VRFIO18 diagnostic writes"
+	depends on SPMI_MTK_PMIF=y
+	help
+	  Allow the two fixed MT6363 VRFIO18 values and their rollback
+	  through the firmware-initialized MT6897 SPMI controller.
+	  The diagnostic module must be loaded separately to run the test.
+	  Keep disabled for regular boot images.
+
+config SPMI_MTK_DEGAS_VCN13_TEST
+	bool "Xiaomi 14T VCN13 diagnostic writes"
+	depends on SPMI_MTK_PMIF=y && !SPMI_MTK_DEGAS_VRFIO18_TEST
+	help
+	  Allow a manually loaded diagnostic module to enable and disable
+	  MT6363 VCN13 at its existing voltage selector on Xiaomi 14T.
+	  The VRFIO18 diagnostic option must be disabled for this test.
+	  Keep disabled for regular boot images.
+
+config SPMI_MTK_DEGAS_CONN_RAILS_TEST
+	bool "Xiaomi 14T combined CONN rail diagnostic writes"
+	depends on SPMI_MTK_PMIF=y
+	depends on !SPMI_MTK_DEGAS_VRFIO18_TEST && !SPMI_MTK_DEGAS_VCN13_TEST
+	help
+	  Allow a manually loaded diagnostic module to pulse both CONN rails.
+	  Accept only fixed VRFIO18 selector values and enable toggles for
+	  VRFIO18 and VCN13. Neither single-rail test option is required.
+	  Keep disabled for regular boot images.
+
+config SPMI_MTK_DEGAS_VCN33_TEST
+	bool "Xiaomi 14T VCN33 diagnostic writes"
+	depends on SPMI_MTK_PMIF=y && SPMI_MTK_DEGAS_CONN_RAILS_TEST
+	help
+	  Allow diagnostic control of the two MT6368 VCN33 LDOs and the
+	  three routing values verified on Xiaomi 14T.
+	  Keep disabled for regular boot images.
+
 endif

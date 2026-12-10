@@ -350,6 +350,26 @@ void mtu3_dev_on_off(struct mtu3 *mtu, int is_on)
 		usb_speed_string(mtu->speed), is_on ? "+" : "-");
 }
 
+/* override the VBUS input while the device function runs */
+static void mtu3_force_vbus(struct mtu3 *mtu, bool on)
+{
+	if (!mtu->ssusb->force_vbus)
+		return;
+
+	if (on) {
+		mtu3_clrbits(mtu->ippc_base, SSUSB_U2_CTRL(0),
+			     SSUSB_U2_PORT_OTG_SEL);
+		mtu3_setbits(mtu->mac_base, U3D_MISC_CTRL,
+			     VBUS_FRC_EN | VBUS_ON);
+	} else {
+		mtu3_clrbits(mtu->mac_base, U3D_MISC_CTRL,
+			     VBUS_FRC_EN | VBUS_ON);
+		if (mtu->ssusb->dr_mode == USB_DR_MODE_OTG)
+			mtu3_setbits(mtu->ippc_base, SSUSB_U2_CTRL(0),
+				     SSUSB_U2_PORT_OTG_SEL);
+	}
+}
+
 void mtu3_start(struct mtu3 *mtu)
 {
 	void __iomem *mbase = mtu->mac_base;
@@ -358,6 +378,7 @@ void mtu3_start(struct mtu3 *mtu)
 		mtu3_readl(mbase, U3D_DEVICE_CONTROL));
 
 	mtu3_dev_power_on(mtu);
+	mtu3_force_vbus(mtu, true);
 	mtu3_csr_init(mtu);
 	mtu3_set_speed(mtu, mtu->speed);
 
@@ -378,6 +399,7 @@ void mtu3_stop(struct mtu3 *mtu)
 	if (mtu->softconnect)
 		mtu3_dev_on_off(mtu, 0);
 
+	mtu3_force_vbus(mtu, false);
 	mtu->is_active = 0;
 	mtu3_dev_power_down(mtu);
 }

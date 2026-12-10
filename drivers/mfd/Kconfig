@@ -9,6 +9,15 @@ menu "Multifunction device drivers"
 config MFD_CORE
 	tristate
 	select IRQ_DOMAIN
+
+config MFD_MTK_SPMI_PMIC
+	tristate "MediaTek SPMI PMICs"
+	depends on OF && SPMI
+	select MFD_CORE
+	select REGMAP_SPMI
+	help
+	  Provide regmap and function devices for MediaTek SPMI PMICs,
+	  including the MT6363 and MT6368.
 	default n
 
 config MFD_CS5535

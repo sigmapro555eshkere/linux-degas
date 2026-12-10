@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mtk.o clk-pll.o clk-gate.o clk-apmixed.o clk-cpumux.o reset.o clk-mux.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK_FHCTL) += clk-fhctl.o clk-pllfh.o
+obj-$(CONFIG_COMMON_CLK_MT6897_SRCLKEN_DIAG) += clk-mt6897-srclken-diag.o
+obj-$(CONFIG_COMMON_CLK_MT6897_MODEM) += clk-mt6897.o clk-mt6897-bus.o
+obj-$(CONFIG_COMMON_CLK_MT6897_AUDIO) += clk-mt6897-audio.o
 
 obj-$(CONFIG_COMMON_CLK_MT6735) += clk-mt6735-apmixedsys.o clk-mt6735-infracfg.o clk-mt6735-pericfg.o clk-mt6735-topckgen.o
 obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o

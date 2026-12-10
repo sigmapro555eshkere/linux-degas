@@ -984,6 +984,13 @@ config REGULATOR_MT6363
 	  This driver supports the control of different power rails of device
 	  through regulator interface.
 
+config REGULATOR_MTK_SPMI_RADIO
+	tristate "MediaTek MT6363 and MT6368 radio regulators"
+	depends on MFD_MTK_SPMI_PMIC
+	help
+	  Provide the MT6363 and MT6368 regulators used by the downstream
+	  MT6897 connectivity and modem drivers.
+
 config REGULATOR_MT6370
 	tristate "MT6370 SubPMIC Regulator"
 	depends on MFD_MT6370

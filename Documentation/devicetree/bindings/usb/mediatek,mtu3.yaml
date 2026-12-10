@@ -206,6 +206,12 @@ properties:
             109 - used by mt8196, IP2, specific 1.09;
             enum: [1, 2, 101, 102, 103, 105, 106, 107, 108, 109]
 
+  mediatek,force-vbus:
+    type: boolean
+    description: |
+      The controller can't sense VBUS on this board. Tell it that VBUS is
+      there whenever the device function is started.
+
   mediatek,u3p-dis-msk:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: The mask to disable u3ports, bit0 for u3port0,

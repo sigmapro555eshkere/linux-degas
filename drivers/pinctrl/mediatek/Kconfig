@@ -196,6 +196,25 @@ config PINCTRL_MT6893
 	  Say yes here to support pin controller and gpio driver
 	  on the MediaTek Dimensity 1200 MT6893 Smartphone SoC.
 
+config PINCTRL_MT6897
+	tristate "MediaTek MT6897 pin control"
+	depends on OF
+	depends on ARM64 || COMPILE_TEST
+	select PINCTRL_MTK_PARIS
+	help
+	  Support pin multiplexing, pin configuration and GPIO on the
+	  MediaTek MT6897 SoC. The driver supports 232 physical GPIOs
+	  and can route interrupts through the MediaTek EINT controller.
+	  EINT routing is described by the board's device tree.
+
+config PINCTRL_MT6897_GPIO_ONLY
+	bool "Skip MT6897 EINT initialization for degas bring-up"
+	depends on PINCTRL_MT6897
+	help
+	  Keep pin multiplexing and GPIO available while diagnosing the
+	  external interrupt controller. GPIO interrupts are unavailable
+	  with this option. Say N for normal operation.
+
 config PINCTRL_MT7622
 	tristate "MediaTek MT7622 pin control"
 	depends on OF

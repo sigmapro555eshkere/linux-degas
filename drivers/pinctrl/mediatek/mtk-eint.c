@@ -370,6 +370,8 @@ static void mtk_eint_irq_handler(struct irq_desc *desc)
 			while (status) {
 				shift = __ffs(status);
 				status &= ~BIT(shift);
+				if (shift + j >= eint->base_pin_num[i])
+					continue;
 				mask = BIT(shift);
 				eint_num = eint->pin_list[i][shift + j];
 

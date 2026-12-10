@@ -100,6 +100,43 @@ config EFI_ARMSTUB_DTB_LOADER
 	  functionality for bootloaders that do not have such support
 	  this option is necessary.
 
+config EFI_DEGAS_GPU_TEST
+	bool "Enable the Xiaomi 14T GPU bring-up option"
+	depends on ARM64 && ARCH_MEDIATEK && EFI_PARAMS_FROM_FDT && DRM_PANTHOR=y
+	help
+	  With efi=degas_gpu, add the mainline GPU nodes to the stub's copy
+	  of the LK device tree on Xiaomi 14T. Use this during bring-up
+	  with the in-memory UEFI loader.
+
+config EFI_DEGAS_WIFI_TEST
+	bool "Enable Xiaomi 14T WLAN on the LK device tree"
+	depends on EFI_DEGAS_GPU_TEST
+	help
+	  Apply the WLAN regulator overlay to the LK device tree when the
+	  Xiaomi 14T firmware selects its Fedora boot path with efi=degas_gpu.
+
+config EFI_DEGAS_MODEM_TEST
+	bool "Enable Xiaomi 14T modem on the LK device tree"
+	depends on EFI_DEGAS_WIFI_TEST && MTK_CCCI_UTIL
+	help
+	  Overlay the MD power domain and the CCCI properties consumed by
+	  the MT6897 modem drivers. Keep the LK-provided firmware and memory
+	  handoff.
+
+config EFI_DEGAS_BATTERY
+	bool "Report the Xiaomi 14T battery on the LK device tree"
+	depends on EFI_DEGAS_GPU_TEST && I2C_GPIO=y && BATTERY_BQ27XXX_I2C=y
+	help
+	  Connect the BQ28Z610 fuel gauge to the mainline battery driver
+	  using GPIO I2C when booting Fedora with the LK device tree.
+
+config EFI_DEGAS_AUDIO
+	bool "Enable Xiaomi 14T audio on the LK device tree"
+	depends on EFI_DEGAS_GPU_TEST && SND_SOC_MT6897
+	help
+	  Describe the MT6897 AFE clock inputs and audio power domain for
+	  the Xiaomi 14T Fedora boot path.
+
 config EFI_BOOTLOADER_CONTROL
 	tristate "EFI Bootloader Control"
 	select UCS2_STRING

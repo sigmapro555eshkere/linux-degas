@@ -13,6 +13,13 @@ menuconfig INPUT_MISC
 
 if INPUT_MISC
 
+config INPUT_DEGAS_POWERKEY
+	tristate "Xiaomi 14T MT6363 power button"
+	depends on MFD_MTK_SPMI_PMIC
+	help
+	  Report the Xiaomi 14T power button using the MT6363 debounce
+	  register when the bootloader-owned PMIF has no usable PMIC IRQ.
+
 config INPUT_88PM860X_ONKEY
 	tristate "88PM860x ONKEY support"
 	depends on MFD_88PM860X
