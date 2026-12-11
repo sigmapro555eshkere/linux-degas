@@ -111,13 +111,13 @@ static const u64 efidrm_primary_plane_format_modifiers[] = {
 
 /* Stock n12a_modes[] from panel-xiaomi-n12a-data.h in nyx. */
 static const struct drm_display_mode efidrm_degas_modes[] = {
-	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
 		   273139, 1220, 1628, 1630, 1634, 0, 2712, 2766, 2776, 2786, 0, 0) },
 	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
 		   347526, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
 	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
 		   463368, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
-	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
+	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 		   556041, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
 };
 
