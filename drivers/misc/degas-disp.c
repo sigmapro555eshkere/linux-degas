@@ -78,6 +78,7 @@
 #define DEGAS_TE_TIMEOUT_US	25000
 #define DEGAS_TE_PERIOD_144_US	6944
 #define DEGAS_TE_ADVANCE_MAX_US	2000
+#define DEGAS_P2_TE_ADVANCE_US	2000
 
 /* MT6897 mtk_dsi_cmdq() and the LK frame trigger use this command queue. */
 #define DEGAS_DSI_START		0x1400d000
@@ -726,6 +727,10 @@ static int __init degas_disp_init(void)
 
 	mutex_lock(&degas_lock);
 	degas_p2_panel = guards_match && degas_find_p2_panel();
+	if (degas_p2_panel) {
+		degas_te_sync = true;
+		degas_te_advance_us = DEGAS_P2_TE_ADVANCE_US;
+	}
 	ret = sysfs_create_group(degas_kobj, &degas_group);
 	if (!ret)
 		smp_store_release(&disp_fb, fb);
