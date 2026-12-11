@@ -1,0 +1,2 @@
+obj-m := degas-nfc.o
+degas-nfc-y := overlay.o nfc.dtbo.o

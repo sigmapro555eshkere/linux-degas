@@ -1,0 +1,13 @@
+[Unit]
+Description=Xiaomi 14T NFC controller
+Requires=degas-radio-pinctrl.service
+After=degas-radio-pinctrl.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/modprobe degas-nfc
+ExecStop=/usr/sbin/modprobe -r degas-nfc
+
+[Install]
+WantedBy=multi-user.target

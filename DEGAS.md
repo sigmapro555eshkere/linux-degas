@@ -12,6 +12,39 @@ the `degas` branch of [nyxianglyph/linux_xiaomi_degas], a fork of
 `fa3ee90f65ab5748d3698a4b8a150c95a42de6a2`. This tree also includes local
 adaptations to those drivers.
 
+## NFC on Fedora
+
+The LK device tree describes the NXP controller at address `0x28` on
+I²C3. Fedora's GPIO-only MT6897 pinctrl setup uses the companion module
+in `tools/degas/nfc/` for the I²C bus and polls the controller's data-ready
+GPIO. The module checks the LK wiring and refuses to load if the native
+I²C3 adapter is already registered.
+
+Build from the kernel source directory using the configured build directory
+and matching module symbols. The Fedora #17 configuration has
+`CONFIG_I2C_GPIO=y`, `CONFIG_OF_OVERLAY=y`, and
+`CONFIG_NFC_NXP_NCI_I2C=m`.
+
+```sh
+make -C "$KBUILD_DIR" ARCH=arm64 LLVM=1 \
+    net/rfkill/rfkill.ko net/nfc/nfc.ko net/nfc/nci/nci.ko \
+    drivers/nfc/nxp-nci/nxp-nci.ko drivers/nfc/nxp-nci/nxp-nci_i2c.ko
+make -C "$KBUILD_DIR" ARCH=arm64 LLVM=1 M="$PWD/tools/degas/nfc" \
+    MO="$OUT_DIR" modules
+```
+
+Pass the same `LOCALVERSION` used for the target kernel to both builds.
+Use the `nxp-nci` and `nxp-nci_i2c` modules from this revision with the
+companion `degas-nfc` module. Install them in the matching kernel's module
+tree and run `depmod`. The included Fedora unit starts NFC after
+`degas-radio-pinctrl.service`.
+
+On the Xiaomi 14T, Fedora #17 registered `nfc0`, completed NCI
+initialization, and detected a tag before reboot. The unit registered
+`nfc0` and NCI initialization passed again after reboot. The tested tag
+reported `SAK=0x08`, consistent with MIFARE Classic 1K. NDEF write
+attempts through neard returned `ENOSPC` for that tag.
+
 See [COPYING](COPYING) and [LICENSES](LICENSES) for the kernel license and
 the individual source files for their copyright and license notices.
 

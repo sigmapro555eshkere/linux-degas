@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/mt65xx.h>
+
+&pio {
+	degas_nfc_pins: degas-nfc-pins {
+		irq-pins {
+			pinmux = <MTK_PIN_NO(37)>;
+			bias-pull-up;
+		};
+
+		clkreq-pins {
+			/* SRCLKENAI0, as in the LK nfc_active state. */
+			pinmux = <(MTK_PIN_NO(84) | 1)>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+};
+
+&{/} {
+	/* HACK(degas): use GPIO I2C while the LK I2C3 adapter is unsupported. */
+	i2c-degas-nfc {
+		compatible = "i2c-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		scl-gpios = <&pio 143 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&pio 144 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+
+		nfc@28 {
+			compatible = "xiaomi,degas-nfc";
+			reg = <0x28>;
+			enable-gpios = <&pio 38 GPIO_ACTIVE_HIGH>;
+			irq-gpios = <&pio 37 GPIO_ACTIVE_HIGH>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&degas_nfc_pins>;
+		};
+	};
+};
