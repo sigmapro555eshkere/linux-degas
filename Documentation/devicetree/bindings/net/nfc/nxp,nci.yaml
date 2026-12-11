@@ -13,6 +13,7 @@ properties:
   compatible:
     oneOf:
       - const: nxp,nxp-nci-i2c
+      - const: xiaomi,degas-nfc
       - items:
           - enum:
               - nxp,nq310
@@ -30,14 +31,33 @@ properties:
   interrupts:
     maxItems: 1
 
+  irq-gpios:
+    description: Active-high data-ready GPIO polled on Xiaomi degas
+    maxItems: 1
+
   reg:
     maxItems: 1
 
 required:
   - compatible
   - enable-gpios
-  - interrupts
   - reg
+
+if:
+  properties:
+    compatible:
+      const: xiaomi,degas-nfc
+then:
+  properties:
+    interrupts: false
+    firmware-gpios: false
+  required:
+    - irq-gpios
+else:
+  properties:
+    irq-gpios: false
+  required:
+    - interrupts
 
 additionalProperties: false
 
