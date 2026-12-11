@@ -347,12 +347,12 @@ static void psci_cpu_deinit_idle(int cpu)
 	psci_cpuidle_use_syscore = false;
 }
 
-static int psci_idle_init_cpu(struct device *dev, int cpu)
+static int psci_idle_init_cpu(struct device *dev, int cpu, bool wfi_default)
 {
 	struct cpuidle_driver *drv;
 	struct device_node *cpu_node;
 	const char *enable_method;
-	int ret = 0;
+	int i, ret = 0;
 
 	cpu_node = of_cpu_device_node_get(cpu);
 	if (!cpu_node)
@@ -409,6 +409,10 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
 		return ret;
 	}
 
+	if (wfi_default)
+		for (i = 1; i < drv->state_count; i++)
+			drv->states[i].flags |= CPUIDLE_FLAG_OFF;
+
 	ret = cpuidle_register(drv, NULL);
 	if (ret)
 		goto deinit;
@@ -421,6 +425,30 @@ deinit:
 	return ret;
 }
 
+static bool psci_idle_degas_wfi_default(void)
+{
+	struct device_node *touch;
+	const char *firmware;
+
+	/*
+	 * HACK(degas): LK identifies the root as MT6897. Use its board-specific
+	 * firmware name to identify degas, where deep PSCI states repeatedly
+	 * fail. Keep the states available for testing through cpuidle sysfs.
+	 */
+	if (!of_machine_is_compatible("mediatek,MT6897"))
+		return false;
+
+	for_each_compatible_node(touch, NULL, "xiaomi,touch-spi") {
+		if (!of_property_read_string(touch, "goodix,firmware-name", &firmware) &&
+		    !strcmp(firmware, "goodix_firmware_degas")) {
+			of_node_put(touch);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /*
  * psci_idle_probe - Initializes PSCI cpuidle driver
  *
@@ -430,12 +458,13 @@ deinit:
  */
 static int psci_cpuidle_probe(struct platform_device *pdev)
 {
+	bool wfi_default = psci_idle_degas_wfi_default();
 	int cpu, ret;
 	struct cpuidle_driver *drv;
 	struct cpuidle_device *dev;
 
 	for_each_present_cpu(cpu) {
-		ret = psci_idle_init_cpu(&pdev->dev, cpu);
+		ret = psci_idle_init_cpu(&pdev->dev, cpu, wfi_default);
 		if (ret)
 			goto out_fail;
 	}
