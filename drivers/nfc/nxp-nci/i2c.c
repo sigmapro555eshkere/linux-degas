@@ -20,7 +20,9 @@
 #include <linux/module.h>
 #include <linux/nfc.h>
 #include <linux/gpio/consumer.h>
+#include <linux/of.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #include <net/nfc/nfc.h>
 
@@ -29,6 +31,7 @@
 #define NXP_NCI_I2C_DRIVER_NAME	"nxp-nci_i2c"
 
 #define NXP_NCI_I2C_MAX_PAYLOAD	32
+#define DEGAS_NFC_POLL_MS	5
 
 struct nxp_nci_i2c_phy {
 	struct i2c_client *i2c_dev;
@@ -36,6 +39,8 @@ struct nxp_nci_i2c_phy {
 
 	struct gpio_desc *gpiod_en;
 	struct gpio_desc *gpiod_fw;
+	struct gpio_desc *gpiod_irq;
+	struct delayed_work poll_work;
 
 	int hard_fault; /*
 			 * < 0 if hardware error occurred (e.g. i2c err)
@@ -48,12 +53,21 @@ static int nxp_nci_i2c_set_mode(void *phy_id,
 {
 	struct nxp_nci_i2c_phy *phy = (struct nxp_nci_i2c_phy *) phy_id;
 
+	if (phy->gpiod_irq && mode == NXP_NCI_MODE_FW)
+		return -EOPNOTSUPP;
+
 	gpiod_set_value_cansleep(phy->gpiod_fw, (mode == NXP_NCI_MODE_FW) ? 1 : 0);
 	gpiod_set_value_cansleep(phy->gpiod_en, (mode != NXP_NCI_MODE_COLD) ? 1 : 0);
 	usleep_range(10000, 15000);
 
-	if (mode == NXP_NCI_MODE_COLD)
+	if (mode == NXP_NCI_MODE_COLD) {
+		if (phy->gpiod_irq)
+			cancel_delayed_work(&phy->poll_work);
 		phy->hard_fault = 0;
+	} else if (phy->gpiod_irq) {
+		queue_delayed_work(system_freezable_wq, &phy->poll_work,
+				   msecs_to_jiffies(DEGAS_NFC_POLL_MS));
+	}
 
 	return 0;
 }
@@ -187,32 +201,15 @@ nci_read_exit:
 	return r;
 }
 
-static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
+static void nxp_nci_i2c_receive(struct nxp_nci_i2c_phy *phy,
+			       struct nxp_nci_info *info)
 {
-	struct nxp_nci_i2c_phy *phy = phy_id;
-	struct i2c_client *client;
-	struct nxp_nci_info *info;
-
+	struct i2c_client *client = phy->i2c_dev;
 	struct sk_buff *skb = NULL;
 	int r = 0;
 
-	if (!phy || !phy->ndev)
-		goto exit_irq_none;
-
-	client = phy->i2c_dev;
-
-	if (!client || irq != client->irq)
-		goto exit_irq_none;
-
-	info = nci_get_drvdata(phy->ndev);
-
-	if (!info)
-		goto exit_irq_none;
-
-	mutex_lock(&info->info_lock);
-
 	if (phy->hard_fault != 0)
-		goto exit_irq_handled;
+		return;
 
 	switch (info->mode) {
 	case NXP_NCI_MODE_NCI:
@@ -222,8 +219,7 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 		r = nxp_nci_i2c_fw_read(phy, &skb);
 		break;
 	case NXP_NCI_MODE_COLD:
-		r = -EREMOTEIO;
-		break;
+		return;
 	}
 
 	if (r == -EREMOTEIO) {
@@ -237,11 +233,11 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 		 * provided data after asserting IRQ.
 		 */
 		dev_dbg(&client->dev, "No data available yet\n");
-		goto exit_irq_handled;
+		return;
 	}
 	if (r < 0) {
 		nfc_err(&client->dev, "Read failed with error %d\n", r);
-		goto exit_irq_handled;
+		return;
 	}
 
 	switch (info->mode) {
@@ -254,13 +250,40 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 	case NXP_NCI_MODE_COLD:
 		break;
 	}
+}
 
-exit_irq_handled:
+static void nxp_nci_i2c_poll(struct work_struct *work)
+{
+	struct nxp_nci_i2c_phy *phy =
+		container_of(to_delayed_work(work), struct nxp_nci_i2c_phy, poll_work);
+	struct nxp_nci_info *info = nci_get_drvdata(phy->ndev);
+	int ready;
+
+	mutex_lock(&info->info_lock);
+	if (info->mode == NXP_NCI_MODE_NCI && !phy->hard_fault) {
+		ready = gpiod_get_value_cansleep(phy->gpiod_irq);
+		if (ready > 0)
+			nxp_nci_i2c_receive(phy, info);
+		else if (ready < 0)
+			dev_err_ratelimited(&phy->i2c_dev->dev,
+					    "Failed to read data-ready GPIO: %d\n", ready);
+
+		if (!phy->hard_fault)
+			queue_delayed_work(system_freezable_wq, &phy->poll_work,
+					   msecs_to_jiffies(DEGAS_NFC_POLL_MS));
+	}
+	mutex_unlock(&info->info_lock);
+}
+
+static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
+{
+	struct nxp_nci_i2c_phy *phy = phy_id;
+	struct nxp_nci_info *info = nci_get_drvdata(phy->ndev);
+
+	mutex_lock(&info->info_lock);
+	nxp_nci_i2c_receive(phy, info);
 	mutex_unlock(&info->info_lock);
 	return IRQ_HANDLED;
-exit_irq_none:
-	WARN_ON_ONCE(1);
-	return IRQ_NONE;
 }
 
 static const struct acpi_gpio_params firmware_gpios = { 1, 0, false };
@@ -308,10 +331,22 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 		return PTR_ERR(phy->gpiod_fw);
 	}
 
+	/* HACK(degas): GPIO-only MT6897 pinctrl has no interrupt domain. */
+	if (of_device_is_compatible(dev->of_node, "xiaomi,degas-nfc")) {
+		phy->gpiod_irq = devm_gpiod_get(dev, "irq", GPIOD_IN);
+		if (IS_ERR(phy->gpiod_irq))
+			return dev_err_probe(dev, PTR_ERR(phy->gpiod_irq),
+					     "Failed to get data-ready GPIO\n");
+		INIT_DELAYED_WORK(&phy->poll_work, nxp_nci_i2c_poll);
+	}
+
 	r = nxp_nci_probe(phy, &client->dev, &i2c_phy_ops,
 			  NXP_NCI_I2C_MAX_PAYLOAD, &phy->ndev);
 	if (r < 0)
 		return r;
+
+	if (phy->gpiod_irq)
+		return 0;
 
 	/*
 	 * ACPI platforms may report incorrect IRQ trigger types
@@ -336,7 +371,8 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 				 NXP_NCI_I2C_DRIVER_NAME, phy);
 	if (r < 0) {
 		nfc_err(&client->dev, "Unable to register IRQ handler\n");
-		nxp_nci_remove(phy->ndev);
+		nxp_nci_unregister(phy->ndev);
+		nci_free_device(phy->ndev);
 	}
 
 	return r;
@@ -346,8 +382,12 @@ static void nxp_nci_i2c_remove(struct i2c_client *client)
 {
 	struct nxp_nci_i2c_phy *phy = i2c_get_clientdata(client);
 
-	nxp_nci_remove(phy->ndev);
-	free_irq(client->irq, phy);
+	nxp_nci_unregister(phy->ndev);
+	if (phy->gpiod_irq)
+		cancel_delayed_work_sync(&phy->poll_work);
+	else
+		free_irq(client->irq, phy);
+	nci_free_device(phy->ndev);
 }
 
 static const struct i2c_device_id nxp_nci_i2c_id_table[] = {
@@ -358,6 +398,7 @@ MODULE_DEVICE_TABLE(i2c, nxp_nci_i2c_id_table);
 
 static const struct of_device_id of_nxp_nci_i2c_match[] = {
 	{ .compatible = "nxp,nxp-nci-i2c" },
+	{ .compatible = "xiaomi,degas-nfc" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, of_nxp_nci_i2c_match);

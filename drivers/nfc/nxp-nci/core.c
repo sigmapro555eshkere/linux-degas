@@ -167,18 +167,19 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
 
 	nci_set_parent_dev(info->ndev, pdev);
 	nci_set_drvdata(info->ndev, info);
+	*ndev = info->ndev;
 	r = nci_register_device(info->ndev);
 	if (r < 0) {
+		*ndev = NULL;
 		nci_free_device(info->ndev);
 		return r;
 	}
 
-	*ndev = info->ndev;
 	return r;
 }
 EXPORT_SYMBOL(nxp_nci_probe);
 
-void nxp_nci_remove(struct nci_dev *ndev)
+void nxp_nci_unregister(struct nci_dev *ndev)
 {
 	struct nxp_nci_info *info = nci_get_drvdata(ndev);
 
@@ -186,17 +187,19 @@ void nxp_nci_remove(struct nci_dev *ndev)
 		nxp_nci_fw_work_complete(info, -ESHUTDOWN);
 	cancel_work_sync(&info->fw_info.work);
 
+	/* nci_unregister_device() can call nxp_nci_close(). */
+	nci_unregister_device(ndev);
+
 	mutex_lock(&info->info_lock);
 
 	if (info->phy_ops->set_mode)
 		info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
 
-	nci_unregister_device(ndev);
-	nci_free_device(ndev);
+	info->mode = NXP_NCI_MODE_COLD;
 
 	mutex_unlock(&info->info_lock);
 }
-EXPORT_SYMBOL(nxp_nci_remove);
+EXPORT_SYMBOL(nxp_nci_unregister);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("NXP NCI NFC driver");
