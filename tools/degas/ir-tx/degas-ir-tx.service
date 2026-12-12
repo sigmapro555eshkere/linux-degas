@@ -1,0 +1,12 @@
+[Unit]
+Description=Xiaomi 14T infrared transmitter
+ConditionPathExists=/usr/lib/modules/%v/updates/degas-ir-tx/degas-ir-tx.ko
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/modprobe degas-ir-tx
+ExecStop=/usr/sbin/modprobe -r degas-ir-tx
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1 @@
+SUBSYSTEM=="lirc", KERNELS=="ir-led", DRIVERS=="gpio-ir-tx", TAG+="uaccess"
