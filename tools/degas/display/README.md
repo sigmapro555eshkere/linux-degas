@@ -8,6 +8,10 @@ with Zink on PanVK. Check the output in the active session with
 The preferred P2 mode in this branch is 144 Hz. KWin can remember a
 different mode for the user.
 
+If SDR colors look oversaturated, see the [N12A display profile](color/README.md)
+for the tested ICC file, installation and rollback instructions. The
+profile can be applied independently of the frame timing settings.
+
 ## Enable the pipeline
 
 On the phone, run these commands from this directory. The kernel checks
