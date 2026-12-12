@@ -38,6 +38,7 @@
  */
 
 #include <linux/cacheflush.h>
+#include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/degas-disp.h>
 #include <linux/init.h>
@@ -51,8 +52,10 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_graph.h>
+#include <linux/pm_qos.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 #include <video/mipi_display.h>
 
 /* Геометрия кадра: stride и virtual_size из /sys/class/graphics/fb0
@@ -124,6 +127,86 @@ static bool frame_pending;
 static u64 pipeline_started, pipeline_done, pipeline_errors, pipeline_overlaps;
 static ktime_t pipeline_last_start;
 static u64 pipeline_late_entry, pipeline_late_copy, pipeline_skipped;
+
+/*
+ * HACK(degas): on MT6897 the little cluster tops out at 2.2 GHz.
+ * Request a temporary minimum only on the two faster policies. Keep
+ * schedutil, cooling constraints and the user's own requests intact.
+ * All state below is protected by degas_lock.
+ */
+#define DEGAS_BOOST_KHZ	2200000
+#define DEGAS_BOOST_MS	48
+
+static bool pipeline_boost;
+static struct {
+	struct cpufreq_policy *policy;
+	struct freq_qos_request request;
+} boosts[2];
+static unsigned int boost_count;
+static unsigned long boost_expires;
+
+static void degas_drop_boost(void)
+{
+	while (boost_count) {
+		unsigned int i = --boost_count;
+
+		freq_qos_remove_request(&boosts[i].request);
+		cpufreq_cpu_put(boosts[i].policy);
+		boosts[i].policy = NULL;
+	}
+}
+
+static void degas_boost_timeout(struct work_struct *work)
+{
+	guard(mutex)(&degas_lock);
+	/* A frame may have extended the deadline while this work waited. */
+	if (time_after_eq(jiffies, boost_expires))
+		degas_drop_boost();
+}
+static DECLARE_DELAYED_WORK(boost_work, degas_boost_timeout);
+
+static void degas_boost_frame(void)
+{
+	struct cpufreq_policy *policy;
+	unsigned long delay = msecs_to_jiffies(DEGAS_BOOST_MS);
+	unsigned int cpu;
+	int ret;
+
+	if (!pipeline_boost)
+		return;
+
+	if (!boost_count) {
+		/* Do not boost for an isolated clock or notification update. */
+		if (!pipeline_last_start ||
+		    ktime_us_delta(ktime_get(), pipeline_last_start) > 25000)
+			return;
+
+		for_each_possible_cpu(cpu) {
+			policy = cpufreq_cpu_get(cpu);
+			if (!policy)
+				continue;
+			if (cpu != cpumask_first(policy->related_cpus) ||
+			    policy->cpuinfo.max_freq <= DEGAS_BOOST_KHZ) {
+				cpufreq_cpu_put(policy);
+				continue;
+			}
+			ret = freq_qos_add_request(&policy->constraints,
+						   &boosts[boost_count].request,
+						   FREQ_QOS_MIN, DEGAS_BOOST_KHZ);
+			if (ret < 0) {
+				cpufreq_cpu_put(policy);
+				continue;
+			}
+			boosts[boost_count++].policy = policy;
+			if (boost_count == ARRAY_SIZE(boosts))
+				break;
+		}
+	}
+	if (boost_count) {
+		boost_expires = jiffies + delay;
+		mod_delayed_work(system_wq, &boost_work, delay);
+	}
+}
 
 /* The current UEFI replaces the LK command line, including the build ID. */
 static int __init degas_fps_setup(char *value)
@@ -521,6 +604,8 @@ int degas_disp_pipeline(unsigned int hz, degas_copy_rows_t copy, void *data)
 			goto out;
 	}
 
+	degas_boost_frame();
+
 	/* Diagnostic thresholds relative to the preceding DSI START. */
 	if (pipeline_last_start && ktime_us_delta(ktime_get(), pipeline_last_start) > 6000)
 		pipeline_late_entry++;
@@ -544,6 +629,7 @@ out:
 	if (ret && ret != -EOPNOTSUPP) {
 		pipeline_errors++;
 		pipeline_enabled = false;
+		degas_drop_boost();
 	}
 	mutex_unlock(&degas_lock);
 	return ret;
@@ -817,9 +903,40 @@ static ssize_t pipeline_store(struct kobject *kobj, struct kobj_attribute *attr,
 	ret = degas_drain_frame();
 	if (ret)
 		return ret;
+	if (!enable)
+		degas_drop_boost();
 	pipeline_enabled = enable;
 	return count;
 }
+
+static ssize_t pipeline_boost_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&degas_lock);
+	return sysfs_emit(buf, "%u\n", pipeline_boost);
+}
+
+static ssize_t pipeline_boost_store(struct kobject *kobj, struct kobj_attribute *attr,
+				    const char *buf, size_t count)
+{
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&degas_lock);
+	if (!degas_p2_panel || !IS_ENABLED(CONFIG_CPU_FREQ))
+		return -EOPNOTSUPP;
+	if (!enable)
+		degas_drop_boost();
+	pipeline_boost = enable;
+	return count;
+}
+
+static struct kobj_attribute attr_pipeline_boost = __ATTR(pipeline_boost, 0600,
+							 pipeline_boost_show,
+							 pipeline_boost_store);
 
 static ssize_t pipeline_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
@@ -851,6 +968,7 @@ static struct kobj_attribute attr_te_advance_us = __ATTR(te_advance_us, 0600,
 
 static struct attribute *degas_attrs[] = {
 	&attr_pipeline.attr,
+	&attr_pipeline_boost.attr,
 	&attr_pipeline_stats.attr,
 	&attr_poke.attr,
 	&attr_pattern.attr,
@@ -953,6 +1071,8 @@ static void __exit degas_disp_exit(void)
 		sysfs_remove_group(degas_kobj, &degas_group);
 		kobject_put(degas_kobj);
 	}
+	cancel_delayed_work_sync(&boost_work);
+	degas_drop_boost();
 	if (disp_fb)
 		memunmap(disp_fb);
 	if (disp_regs)
