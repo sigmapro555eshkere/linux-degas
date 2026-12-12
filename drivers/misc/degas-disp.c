@@ -118,6 +118,13 @@ static bool degas_te_sync;
 static unsigned int degas_te_advance_us;
 static unsigned int degas_panel_hz;
 
+/* HACK(degas): only for the P2 command-mode 120 Hz path, under degas_lock. */
+static bool pipeline_enabled;
+static bool frame_pending;
+static u64 pipeline_started, pipeline_done, pipeline_errors, pipeline_overlaps;
+static ktime_t pipeline_last_start;
+static u64 pipeline_late_entry, pipeline_late_copy, pipeline_skipped;
+
 /* The current UEFI replaces the LK command line, including the build ID. */
 static int __init degas_fps_setup(char *value)
 {
@@ -334,19 +341,57 @@ static void degas_wait_frame_advance(unsigned int advance_us)
 		pr_warn_ratelimited("degas-disp: TE wait timed out, submitting frame\n");
 }
 
+/*
+ * Both OVL halves read the same backing store. ADDCON_DBG.ROI_Y is
+ * bits 28:16 at offset 0x244 (MT6897 mtk_disp_ovl.c). The previous
+ * end position persists while idle. Never use it as progress until
+ * both counters have restarted with BUSY set for the new transfer.
+ */
+static unsigned int degas_ovl_y(u32 base)
+{
+	return (readl(reg(base + 0x244)) >> 16) & 0x1fff;
+}
+
+static bool degas_scanning(void)
+{
+	return (readl(reg(DEGAS_DSI_INTSTA)) & DEGAS_DSI_BUSY) &&
+	       degas_ovl_y(0x14402000) < DEGAS_FB_HEIGHT &&
+	       degas_ovl_y(0x14602000) < DEGAS_FB_HEIGHT;
+}
+
+static int degas_drain_frame(void)
+{
+	u32 status;
+	int ret;
+
+	if (!frame_pending)
+		return 0;
+
+	ret = degas_wait_dsi(DEGAS_DSI_BUSY | DEGAS_DSI_FRAME_DONE,
+			     DEGAS_DSI_FRAME_DONE, "pipeline drain", &status);
+	if (!ret) {
+		frame_pending = false;
+		pipeline_done++;
+	}
+	return ret;
+}
+
 /* The register sequence is shared with DegasDisplayRefresh() in UEFI. */
-static int degas_refresh(u32 *status)
+static int degas_refresh(u32 *status, bool pipeline)
 {
 	bool advance = degas_te_sync && degas_panel_hz == 144 &&
 		       degas_te_advance_us;
 	int ret;
 
-	dcache_clean_poc((unsigned long)disp_fb,
-			 (unsigned long)disp_fb + DEGAS_FB_SIZE);
+	if (!pipeline)
+		dcache_clean_poc((unsigned long)disp_fb,
+				 (unsigned long)disp_fb + DEGAS_FB_SIZE);
 
 	/* HACK(degas): mirror the TE-gated trigger in UEFI's GceFramePacket.h. */
 	if (degas_te_sync && !advance) {
-		ret = degas_wait_te(DEGAS_TE_TIMEOUT_US);
+		ret = degas_wait_te_poll(DEGAS_TE_TIMEOUT_US, pipeline ? 25 : DEGAS_POLL_US);
+		if (ret && pipeline)
+			return ret;
 		if (ret)
 			pr_warn_ratelimited("degas-disp: TE wait timed out, submitting frame\n");
 		else
@@ -396,10 +441,114 @@ static int degas_refresh(u32 *status)
 	writel(readl(reg(DEGAS_DSI_START)) & ~1U, reg(DEGAS_DSI_START));
 	writel(readl(reg(DEGAS_DSI_START)) | BIT(0), reg(DEGAS_DSI_START));
 
+	if (pipeline) {
+		bool scanning;
+		ktime_t now = ktime_get();
+
+		/* Count gaps longer than 1.5 periods, including client pauses. */
+		if (pipeline_last_start && ktime_us_delta(now, pipeline_last_start) > 12500)
+			pipeline_skipped++;
+		pipeline_last_start = now;
+		pipeline_started++;
+		frame_pending = true;
+		ret = read_poll_timeout(degas_scanning, scanning, scanning, 20, 1000, false);
+		if (!ret)
+			return 0;
+
+		/* A late wakeup or a stalled counter requires synchronous completion. */
+		return degas_drain_frame();
+	}
+
 	/* BUSY can still be clear immediately after START. Require a new frame. */
 	return degas_wait_dsi(DEGAS_DSI_BUSY | DEGAS_DSI_FRAME_DONE,
 			      DEGAS_DSI_FRAME_DONE, "frame transfer", status);
 }
+
+/*
+ * Only overwrite complete rows already consumed by BOTH pipes. Keep a
+ * guard band behind the slower pipe. A stalled or invalid counter, and
+ * the last band, always take the FRAME_DONE + !BUSY path. No new DSI
+ * transaction can start until that check succeeds.
+ */
+static int degas_wait_rows(unsigned int end)
+{
+	unsigned int left, right;
+	ktime_t deadline;
+
+	if (!frame_pending)
+		return 0;
+	if (end + 8 >= DEGAS_FB_HEIGHT)
+		return degas_drain_frame();
+
+	deadline = ktime_add_us(ktime_get(), 1000);
+	do {
+		left = degas_ovl_y(0x14402000);
+		right = degas_ovl_y(0x14602000);
+		if (left >= DEGAS_FB_HEIGHT || right >= DEGAS_FB_HEIGHT)
+			break;
+		if (min(left, right) >= end + 8)
+			return 0;
+		usleep_range(20, 50);
+	} while (ktime_before(ktime_get(), deadline));
+
+	return degas_drain_frame();
+}
+
+/* HACK(degas): return -EOPNOTSUPP only when the normal sysfb copy is safe. */
+int degas_disp_pipeline(unsigned int hz, degas_copy_rows_t copy, void *data)
+{
+	unsigned long base = (unsigned long)disp_fb;
+	unsigned int first, end;
+	u32 status;
+	int ret;
+
+	mutex_lock(&degas_lock);
+	if (!pipeline_enabled || !degas_te_sync || !copy || hz != 120 ||
+	    degas_panel_hz != hz) {
+		ret = degas_drain_frame();
+		if (!ret)
+			ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	if (!base || !degas_guards_match() || !degas_ovl_ready()) {
+		ret = -EIO;
+		goto out;
+	}
+	if (!frame_pending) {
+		ret = degas_wait_dsi(DEGAS_DSI_BUSY, 0, "pipeline idle", &status);
+		if (ret)
+			goto out;
+	}
+
+	/* Diagnostic thresholds relative to the preceding DSI START. */
+	if (pipeline_last_start && ktime_us_delta(ktime_get(), pipeline_last_start) > 6000)
+		pipeline_late_entry++;
+
+	for (first = 0; first < DEGAS_FB_HEIGHT; first = end) {
+		end = min(first + 128, DEGAS_FB_HEIGHT);
+		ret = degas_wait_rows(end);
+		if (ret)
+			goto out;
+		if (!first && frame_pending)
+			pipeline_overlaps++;
+		copy(data, first, end);
+		dcache_clean_poc(base + first * DEGAS_FB_PITCH,
+				 base + end * DEGAS_FB_PITCH);
+	}
+
+	if (pipeline_last_start && ktime_us_delta(ktime_get(), pipeline_last_start) > 8200)
+		pipeline_late_copy++;
+	ret = degas_refresh(&status, true);
+out:
+	if (ret && ret != -EOPNOTSUPP) {
+		pipeline_errors++;
+		pipeline_enabled = false;
+	}
+	mutex_unlock(&degas_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(degas_disp_pipeline);
 
 enum degas_frame {
 	DEGAS_FRAME_CURRENT,
@@ -445,6 +594,9 @@ static int degas_push_frame(enum degas_frame frame, bool report, unsigned int hz
 		ret = -EIO;
 		goto out_unlock;
 	}
+	ret = degas_drain_frame();
+	if (ret)
+		goto out_unlock;
 	ret = degas_wait_dsi(DEGAS_DSI_BUSY, 0, "DSI idle before transfer", &status);
 	if (ret)
 		goto out_unlock;
@@ -460,7 +612,7 @@ static int degas_push_frame(enum degas_frame frame, bool report, unsigned int hz
 	else if (frame == DEGAS_FRAME_PATTERN)
 		degas_fill_pattern();
 
-	ret = degas_refresh(&status);
+	ret = degas_refresh(&status, false);
 	if (!ret && report)
 		pr_info_ratelimited("degas-disp: %s complete, DSI INTSTA=%#010x\n",
 				    frame_names[frame], status);
@@ -643,6 +795,49 @@ static ssize_t te_advance_us_store(struct kobject *kobj,
 	return count;
 }
 
+static ssize_t pipeline_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	guard(mutex)(&degas_lock);
+	return sysfs_emit(buf, "%u\n", pipeline_enabled);
+}
+
+static ssize_t pipeline_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&degas_lock);
+	if (!degas_p2_panel || (enable && !degas_te_sync))
+		return -EOPNOTSUPP;
+	ret = degas_drain_frame();
+	if (ret)
+		return ret;
+	pipeline_enabled = enable;
+	return count;
+}
+
+static ssize_t pipeline_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	int len, ret;
+
+	guard(mutex)(&degas_lock);
+	ret = degas_drain_frame();
+	if (ret)
+		return ret;
+	len = sysfs_emit(buf, "started=%llu done=%llu overlaps=%llu errors=%llu\n",
+			 pipeline_started, pipeline_done, pipeline_overlaps, pipeline_errors);
+	return len + sysfs_emit_at(buf, len, "entry6ms=%llu ready8200us=%llu gaps12500us=%llu\n",
+				   pipeline_late_entry, pipeline_late_copy, pipeline_skipped);
+}
+
+static struct kobj_attribute attr_pipeline = __ATTR(pipeline, 0600, pipeline_show, pipeline_store);
+static struct kobj_attribute attr_pipeline_stats = __ATTR(pipeline_stats, 0400,
+							 pipeline_stats_show, NULL);
 static struct kobj_attribute attr_poke = __ATTR_WO(poke);
 static struct kobj_attribute attr_pattern = __ATTR_WO(pattern);
 static struct kobj_attribute attr_refresh = __ATTR_WO(refresh);
@@ -655,6 +850,8 @@ static struct kobj_attribute attr_te_advance_us = __ATTR(te_advance_us, 0600,
 						       te_advance_us_store);
 
 static struct attribute *degas_attrs[] = {
+	&attr_pipeline.attr,
+	&attr_pipeline_stats.attr,
 	&attr_poke.attr,
 	&attr_pattern.attr,
 	&attr_refresh.attr,

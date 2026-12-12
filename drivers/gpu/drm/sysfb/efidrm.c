@@ -134,17 +134,73 @@ static void efidrm_flush_degas(struct drm_device *dev, unsigned int hz)
 		dev_warn_ratelimited(dev->dev, "Degas panel update (%u Hz): %d\n", hz, ret);
 }
 
+/* HACK(degas): the P2 pipeline needs a complete, unscaled primary plane. */
+static void efidrm_copy_rows(void *data, unsigned int first, unsigned int end)
+{
+	struct drm_plane_state *ps = data;
+	struct drm_sysfb_plane_state *sp = to_drm_sysfb_plane_state(ps);
+	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(ps->plane->dev);
+	struct iosys_map dst = sysfb->fb_addr;
+	struct drm_rect clip = ps->dst;
+
+	clip.y1 = first;
+	clip.y2 = end;
+	iosys_map_incr(&dst, first * sysfb->fb_pitch);
+	sp->blit_to_crtc(&dst, &sysfb->fb_pitch, sp->base.data, ps->fb, &clip,
+			 &sp->base.fmtcnv_state);
+}
+
+static int efidrm_pipeline(struct drm_plane_state *ps, unsigned int hz)
+{
+	struct drm_device *dev = ps->plane->dev;
+	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(dev);
+	struct drm_rect screen = DRM_RECT_INIT(0, 0, sysfb->fb_mode.hdisplay,
+					       sysfb->fb_mode.vdisplay);
+	int ret, idx;
+
+	if (hz != 120 || !ps->visible || ps->src.x1 || ps->src.y1 ||
+	    !drm_rect_equals(&ps->dst, &screen))
+		return degas_disp_pipeline(0, NULL, NULL);
+
+	ret = drm_gem_fb_begin_cpu_access(ps->fb, DMA_FROM_DEVICE);
+	if (ret)
+		return -EIO;
+	if (drm_dev_enter(dev, &idx)) {
+		ret = degas_disp_pipeline(hz, efidrm_copy_rows, ps);
+		drm_dev_exit(idx);
+	} else {
+		ret = -ENODEV;
+	}
+	drm_gem_fb_end_cpu_access(ps->fb, DMA_FROM_DEVICE);
+	return ret;
+}
+
 static void efidrm_plane_update(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, plane_state->crtc);
+	struct efidrm_device *efi = container_of(plane->dev, struct efidrm_device, sysfb.dev);
+	unsigned int hz = drm_mode_vrefresh(&crtc_state->mode);
+	int ret;
 
+	if (efi->degas_scanout) {
+		ret = efidrm_pipeline(plane_state, hz);
+		if (ret != -EOPNOTSUPP) {
+			if (ret)
+				drm_err_ratelimited(plane->dev, "Degas pipeline failed: %d\n", ret);
+			return;
+		}
+	}
 	drm_sysfb_plane_helper_atomic_update(plane, state);
-	efidrm_flush_degas(plane->dev, drm_mode_vrefresh(&crtc_state->mode));
+	efidrm_flush_degas(plane->dev, hz);
 }
 
 static void efidrm_plane_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
+	struct efidrm_device *efi = container_of(plane->dev, struct efidrm_device, sysfb.dev);
+
+	if (efi->degas_scanout && degas_disp_pipeline(0, NULL, NULL) != -EOPNOTSUPP)
+		return;
 	drm_sysfb_plane_helper_atomic_disable(plane, state);
 	efidrm_flush_degas(plane->dev, 0);
 }
