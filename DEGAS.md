@@ -12,6 +12,15 @@ the `degas` branch of [nyxianglyph/linux_xiaomi_degas], a fork of
 `fa3ee90f65ab5748d3698a4b8a150c95a42de6a2`. This tree also includes local
 adaptations to those drivers.
 
+## P2 display at 120 Hz
+
+The optional display pipeline overlaps the next EFI framebuffer copy with
+the previous DSI transfer. It is specific to the P2 panel at 120 Hz. Both
+the pipeline and its temporary CPU frequency request default to off.
+
+See [the Fedora setup and frame measurements](tools/degas/display/README.md)
+for the KWin settings, workloads and recovery steps.
+
 ## NFC on Fedora
 
 The LK device tree describes the NXP controller at address `0x28` on
