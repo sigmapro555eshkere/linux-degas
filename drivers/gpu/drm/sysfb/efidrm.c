@@ -307,6 +307,7 @@ static struct efidrm_device *efidrm_device_create(struct drm_driver *drv,
 	struct drm_encoder *encoder;
 	struct drm_connector *connector;
 	unsigned long max_width, max_height;
+	int connector_type = DRM_MODE_CONNECTOR_Unknown;
 	size_t nformats;
 	int ret;
 
@@ -489,9 +490,13 @@ modeset:
 
 	/* Connector */
 
+	/* HACK(degas): the verified firmware scanout feeds the built-in DSI panel. */
+	if (efi->degas_scanout)
+		connector_type = DRM_MODE_CONNECTOR_DSI;
+
 	connector = &efi->connector;
 	ret = drm_connector_init(dev, connector, &efidrm_connector_funcs,
-				 DRM_MODE_CONNECTOR_Unknown);
+				 connector_type);
 	if (ret)
 		return ERR_PTR(ret);
 	drm_connector_helper_add(connector, &efidrm_connector_helper_funcs);
