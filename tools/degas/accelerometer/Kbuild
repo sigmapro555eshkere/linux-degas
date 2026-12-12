@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := degas-accelerometer.o
+degas-accelerometer-y := accel.o accelerometer.dtbo.o

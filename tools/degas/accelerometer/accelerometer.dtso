@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/mt65xx.h>
+
+&pio {
+	degas_scp_spi1_pins: degas-scp-spi1-pins {
+		pins {
+			pinmux = <(MTK_PIN_NO(54) | 1) (MTK_PIN_NO(55) | 1)
+				  (MTK_PIN_NO(56) | 1) (MTK_PIN_NO(57) | 1)>;
+		};
+	};
+};
+
+&scp {
+	status = "disabled";
+};
+
+&{/} {
+	/* HACK(degas): SPI and IIO buffering are disabled in Fedora #3. */
+	accelerometer {
+		compatible = "xiaomi,degas-accelerometer";
+		sck-gpios = <&pio 54 GPIO_ACTIVE_HIGH>;
+		cs-gpios = <&pio 55 GPIO_ACTIVE_LOW>;
+		miso-gpios = <&pio 56 GPIO_ACTIVE_HIGH>;
+		mosi-gpios = <&pio 57 GPIO_ACTIVE_HIGH>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "-1", "0",
+			       "0", "0", "1";
+		pinctrl-names = "scp";
+		pinctrl-0 = <&degas_scp_spi1_pins>;
+	};
+};

@@ -1,0 +1,13 @@
+[Unit]
+Description=Xiaomi 14T accelerometer
+After=systemd-modules-load.service degas-radio-pinctrl.service
+ConditionPathExists=/usr/lib/modules/%v/updates/degas-accelerometer/degas-accelerometer.ko
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/modprobe degas-accelerometer
+ExecStop=/usr/sbin/modprobe -r degas-accelerometer
+
+[Install]
+WantedBy=multi-user.target
