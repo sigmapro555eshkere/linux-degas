@@ -21,6 +21,14 @@ the pipeline and its temporary CPU frequency request default to off.
 See [the Fedora setup and frame measurements](tools/degas/display/README.md)
 for the KWin settings, workloads and recovery steps.
 
+## GNSS on Fedora
+
+The [GNSS package](tools/degas/gnss/README.md) builds the MediaTek v051
+module and connects the phone's HyperOS 3 receiver daemon to GeoClue
+through a local socket. The tested setup uses Android slot A. On the
+Xiaomi 14T, GeoClue obtained a position in 40 seconds with network
+location sources disabled.
+
 ## NFC on Fedora
 
 The LK device tree describes the NXP controller at address `0x28` on

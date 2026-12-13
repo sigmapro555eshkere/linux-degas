@@ -1,0 +1,12 @@
+[Unit]
+Description=MediaTek GNSS session for GeoClue
+After=degas-modem-prepare.service
+
+[Service]
+ExecStart=/usr/local/sbin/degas-gnss --socket
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+KillMode=mixed
+TimeoutStopSec=15
+PrivateTmp=yes

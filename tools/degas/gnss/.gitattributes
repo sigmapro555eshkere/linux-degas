@@ -1,0 +1,2 @@
+# A unified diff prefixes each context line, including blank lines, with a space.
+0001-port-v051-to-mainline.patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof

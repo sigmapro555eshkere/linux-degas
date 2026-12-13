@@ -1,0 +1,233 @@
+--- a/connectivity/gps/data_link/plat/v051/Kbuild
++++ b/connectivity/gps/data_link/plat/v051/Kbuild
+@@ -74,22 +74,24 @@
+ 
+ GPS_DRV_CONTROL_LNA := n
+ GPS_DL_HAS_MOCK := n
+-GPS_SRC_FOLDER := $(srctree)/$(src)/../..
++GPS_SRC_FOLDER := $(src)/../..
+ ccflags-y += -DMTK_GENERIC_HAL
++# HACK(degas): GPS SiP function ID from HyperOS gps_drv_dl_v051.ko.
++ccflags-y += -DMTK_SIP_KERNEL_GPS_CONTROL=0xc2000537
+ 
+-ccflags-y += -I$(srctree)/$(src)
+-ccflags-y += -I$(srctree)/$(src)/inc
+-ccflags-y += -I$(srctree)/$(src)/hw/inc
++ccflags-y += -I$(src)
++ccflags-y += -I$(src)/inc
++ccflags-y += -I$(src)/hw/inc
+ 
+-CONNINFRA_SRC_FOLDER := $(srctree)/$(src)/../../../../conninfra
++CONNINFRA_SRC_FOLDER := $(srctree)/drivers/misc/mediatek/connectivity/conninfra
+ ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/include
+-ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/conn_drv/connv2/debug_utility/metlog
++ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/debug_utility/metlog
+ ccflags-y += -DGPS_DL_HAS_CONNINFRA_DRV=1
+ 
+-ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/conn_drv/connv2/debug_utility/include
+-ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/conn_drv/connv2/debug_utility/connsyslog
+-ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/conn_drv/connv2/debug_utility/coredump
+-ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/conn_drv/connv2/debug_utility
++ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/debug_utility/include
++ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/debug_utility/connsyslog
++ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/debug_utility/coredump
++ccflags-y += -I$(CONNINFRA_SRC_FOLDER)/debug_utility
+ ccflags-y += -I$(GPS_SRC_FOLDER)/../fw_log/inc
+ 
+ ccflags-y += -I$(GPS_SRC_FOLDER)/inc
+@@ -166,8 +168,6 @@
+ ccflags-y += -DGPS_DL_HAS_MOCK=1
+ endif
+ 
+-$(MODULE_NAME)-objs += fw_log_gps.o
+-$(MODULE_NAME)-objs += fw_log/fw_log_gps_lib.o
+ 
+ endif #ifeq ($(CONFIG_MTK_GPS_SUPPORT), y)
+ # EOF
+--- a/connectivity/gps/data_link/gps_dl_module.c
++++ b/connectivity/gps/data_link/gps_dl_module.c
+@@ -17,9 +17,6 @@
+ 	int ret = 0;
+ 
+ 	mtk_gps_data_link_devices_init();
+-#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
+-	mtk_gps_fw_log_init();
+-#endif
+ 
+ 	return ret;
+ }
+@@ -27,9 +24,6 @@
+ /*****************************************************************************/
+ static void gps_dl_mod_exit(void)
+ {
+-#ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
+-	mtk_gps_fw_log_exit();
+-#endif
+ 	mtk_gps_data_link_devices_exit();
+ }
+ 
+--- a/connectivity/gps/data_link/linux/gps_each_device.c
++++ b/connectivity/gps/data_link/linux/gps_each_device.c
+@@ -563,7 +563,7 @@
+ 		return result;
+ 	}
+ 
+-	dev->cls = class_create(THIS_MODULE, dev->cfg.dev_name);
++	dev->cls = class_create(dev->cfg.dev_name);
+ 	if (IS_ERR(dev->cls)) {
+ 		GDL_LOGE("class_create fail on %s", dev->cfg.dev_name);
+ 		return -1;
+--- a/connectivity/gps/data_link/linux/gps_dl_emi.c
++++ b/connectivity/gps/data_link/linux/gps_dl_emi.c
+@@ -218,7 +218,7 @@
+ 		goto err_out;
+ 	}
+ 
+-	gps_icap_dev_ptr->cls = class_create(THIS_MODULE, "gpsemi");
++	gps_icap_dev_ptr->cls = class_create("gpsemi");
+ 	if (IS_ERR(gps_icap_dev_ptr->cls)) {
+ 		GDL_LOGE("unable to create class, err = %d\n", (int)PTR_ERR(gps_icap_dev_ptr->cls));
+ 		goto err_out;
+--- a/connectivity/gps/data_link/linux/gps_dl_linux_plat_drv.c
++++ b/connectivity/gps/data_link/linux/gps_dl_linux_plat_drv.c
+@@ -579,14 +579,13 @@
+ 	return 0;
+ }
+ 
+-static int gps_dl_remove(struct platform_device *pdev)
++static void gps_dl_remove(struct platform_device *pdev)
+ {
+ 	struct gps_each_device *p_each_dev = gps_dl_device_get(GPS_DATA_LINK_ID0);
+ 
+ 	GDL_LOGW_INI("do gps_dl_remove");
+ 	platform_set_drvdata(pdev, NULL);
+ 	p_each_dev->private_data = NULL;
+-	return 0;
+ }
+ 
+ static int gps_dl_drv_suspend(struct device *dev)
+--- a/connectivity/gps/data_link/linux/gps_dl_osal.c
++++ b/connectivity/gps/data_link/linux/gps_dl_osal.c
+@@ -11,7 +11,8 @@
+ 
+ char *gps_dl_osal_strncpy(char *dst, const char *src, unsigned int len)
+ {
+-	return strncpy(dst, src, len);
++	strscpy(dst, src, len);
++	return dst;
+ }
+ 
+ char *gps_dl_osal_strsep(char **str, const char *c)
+@@ -345,7 +346,7 @@
+ {
+ 	struct timer_list *timer = &pTimer->timer;
+ 
+-	del_timer(timer);
++	timer_delete(timer);
+ 	return 0;
+ }
+ 
+@@ -353,7 +354,7 @@
+ {
+ 	struct timer_list *timer = &pTimer->timer;
+ 
+-	del_timer_sync(timer);
++	timer_delete_sync(timer);
+ 	return 0;
+ }
+ 
+--- a/connectivity/gps/data_link/linux/gps_dl_linux_clock_mng.c
++++ b/connectivity/gps/data_link/linux/gps_dl_linux_clock_mng.c
+@@ -9,6 +9,7 @@
+ #include <linux/regmap.h>
+ #include "gps_dl_linux_clock_mng.h"
+ #include "gps_dl_config.h"
++#include "conninfra.h"
+ 
+ 
+ /*******************************************************************************
+@@ -103,11 +104,25 @@
+ 	int retval = 0;
+ 
+ 	if (!map) {
+-		GDL_LOGE("failed to get regmap.\n");
+-		return -1;
++		/* HACK(degas): Use the board's conninfra clock selection when
++		 * mainline has no MT6685 GPS child and its regmap.
++		 */
++		value = conninfra_get_clock_schematic();
++		switch (value) {
++		case CONNSYS_CLOCK_SCHEMATIC_26M_COTMS:
++		case CONNSYS_CLOCK_SCHEMATIC_26M_EXTCXO:
++			return 0;
++		case CONNSYS_CLOCK_SCHEMATIC_52M_COTMS:
++		case CONNSYS_CLOCK_SCHEMATIC_52M_EXTCXO:
++			return 1;
++		default:
++			return -ENODEV;
++		}
+ 	}
+ 
+-	regmap_read(map, DCXO_DIGCLK_ELR, &value);
++	retval = regmap_read(map, DCXO_DIGCLK_ELR, &value);
++	if (retval)
++		return retval;
+ 	if (value & 0x1)
+ 		retval = 1; /*52M*/
+ 	else
+--- a/connectivity/gps/data_link/hw/inc/gps_dl_hw_atf.h
++++ b/connectivity/gps/data_link/hw/inc/gps_dl_hw_atf.h
+@@ -92,6 +92,8 @@
+ #endif
+ 	SMC_GPS_DL_HW_DEP_SET_HOST_CSR_GPS_DBG_SEL_OPID = 0x48,
+ 	SMC_GPS_DL_HW_DEP_SET_HOST_CSR2BGF_DBG_SEL_OPID = 0x49,
++	/* HACK(degas): Verified in the HyperOS 3 v051 GPS startup path. */
++	SMC_GPS_SET_ADIE_CHIP_ID_OPID = 0x4a,
+ #ifdef GPS_DL_ENABLE_MET
+ 	SMC_GPS_DL_HW_DEP_SET_EMI_WRITE_RANGE = 0x60,
+ 	SMC_GPS_DL_HW_DEP_SET_RINGBUFFER_MODE = 0x61,
+--- a/connectivity/gps/data_link/plat/v051/gps_dl_hw_dep_bgf.c
++++ b/connectivity/gps/data_link/plat/v051/gps_dl_hw_dep_bgf.c
+@@ -311,6 +311,7 @@
+ 
+ bool gps_dl_hw_gps_common_on_inner(void)
+ {
++	struct arm_smccc_res adie_res;
+ 	int poll_okay = -1;
+ 	unsigned int adie_ver;
+ 
+@@ -327,6 +328,9 @@
+ 		goto _fail_adie_ver_not_okay;
+ 	}
+ 	gps_dl_hal_set_adie_ver(adie_ver);
++	arm_smccc_smc(MTK_SIP_KERNEL_GPS_CONTROL, SMC_GPS_SET_ADIE_CHIP_ID_OPID,
++		      adie_ver, 0, 0, 0, 0, 0, &adie_res);
++	GDL_LOGW("GPS TF-A A-die ID 0x%04x, result %ld", adie_ver, (long)adie_res.a0);
+ #endif
+ 
+ 	GDL_LOGW("adie_ver = 0x%08x is ok", adie_ver);
+--- a/connectivity/gps/data_link/hal/gps_dl_hal.c
++++ b/connectivity/gps/data_link/hal/gps_dl_hal.c
+@@ -298,7 +298,21 @@
+ 			return false; /* not okay */
+ 		}
+ 
+-		gps_dl_hw_get_mcub_info(link_id, &d2a);
++		if (gps_dl_hw_get_mcub_info(link_id, &d2a) != HW_OKAY) {
++			GDL_LOGXE(link_id, "MCUB read failed");
++			return false;
++		}
++
++		/* HACK(degas): On shutdown the MT6897 SiP can return this
++		 * value in all three words. Bit 0 is not a RAM-ready event.
++		 * Leave the IRQ masked and let the caller finish closing.
++		 */
++		if (d2a.flag == 0xdead0001 && d2a.dat0 == d2a.flag &&
++		    d2a.dat1 == d2a.flag) {
++			GDL_LOGXE(link_id, "MCUB unavailable during poll");
++			return false;
++		}
++
+ 		if (d2a.flag == 0)
+ 			break;
+ 
