@@ -4,6 +4,7 @@
 #include <linux/clk.h>
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 
@@ -19,6 +20,9 @@
 struct panthor_devfreq {
 	/** @devfreq: devfreq device. */
 	struct devfreq *devfreq;
+
+	/** @profile: Per-GPU settings, including the writable polling interval. */
+	struct devfreq_dev_profile profile;
 
 	/** @gov_data: Governor data. */
 	struct devfreq_simple_ondemand_data gov_data;
@@ -122,7 +126,7 @@ static int panthor_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 	return 0;
 }
 
-static struct devfreq_dev_profile panthor_devfreq_profile = {
+static const struct devfreq_dev_profile panthor_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
 	.polling_ms = 50, /* ~3 frames */
 	.target = panthor_devfreq_target,
@@ -218,7 +222,15 @@ int panthor_devfreq_init(struct panthor_device *ptdev)
 	if (IS_ERR(opp))
 		return PTR_ERR(opp);
 
-	panthor_devfreq_profile.initial_freq = cur_freq;
+	pdevfreq->profile = panthor_devfreq_profile;
+	pdevfreq->profile.initial_freq = cur_freq;
+
+	/*
+	 * HACK(degas): On MT6897 a short burst can finish before the first
+	 * 50 ms sample, leaving the GPU at its idle OPP throughout the burst.
+	 */
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6897-mali"))
+		pdevfreq->profile.polling_ms = 8;
 
 	/*
 	 * Set the recommend OPP this will enable and configure the regulator
@@ -246,7 +258,7 @@ int panthor_devfreq_init(struct panthor_device *ptdev)
 	pdevfreq->gov_data.upthreshold = 45;
 	pdevfreq->gov_data.downdifferential = 5;
 
-	pdevfreq->devfreq = devm_devfreq_add_device(dev, &panthor_devfreq_profile,
+	pdevfreq->devfreq = devm_devfreq_add_device(dev, &pdevfreq->profile,
 						    DEVFREQ_GOV_SIMPLE_ONDEMAND,
 						    &pdevfreq->gov_data);
 	if (IS_ERR(pdevfreq->devfreq)) {
