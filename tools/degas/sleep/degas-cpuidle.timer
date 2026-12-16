@@ -1,0 +1,13 @@
+[Unit]
+Description=Wait for the Xiaomi 14T CPU power firmware to finish startup
+ConditionPathExists=/usr/local/libexec/degas-sleep/%v/degas-lpm.ko
+
+[Timer]
+# ATF requires CNTPCT >= 520000001 at 13 MHz. Count from Linux boot
+# to keep a margin even if almost no time was spent in the UEFI menu.
+OnBootSec=42s
+AccuracySec=1s
+RemainAfterElapse=yes
+
+[Install]
+WantedBy=timers.target

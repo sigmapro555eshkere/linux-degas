@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Prepare the LK USB gadget and CPU0 timer for systemd suspend."""
+
+from pathlib import Path
+import os
+import subprocess
+import sys
+import time
+
+STATE = Path("/run/degas-suspend")
+GADGET = Path("/sys/kernel/config/usb_gadget/degas")
+UDC = GADGET / "UDC"
+IDLE = Path("/sys/devices/system/cpu/cpu0/cpuidle")
+POWERKEY = Path("/sys/bus/platform/drivers/degas-mt6363-powerkey")
+PROFILE = Path(__file__).resolve().parent / os.uname().release / "degas-lpm.ko"
+
+
+def read(path):
+    return path.read_text().strip()
+
+
+def prepare():
+    if not PROFILE.is_file():
+        return
+    if not any(read(p) == "enabled" for p in POWERKEY.glob("degas-*/power/wakeup")):
+        raise RuntimeError("MT6363 wake button unavailable")
+    if read(IDLE / "state0/name") != "WFI" or read(IDLE / "state0/disable") != "0":
+        raise RuntimeError("CPU0 WFI unavailable")
+    # Keep one local tick alive for the polled wake button. Preserve the
+    # state of each CPU0 switch, including the early boot WFI-only case.
+    for state in IDLE.glob("state[1-9]"):
+        if read(state / "disable") == "0":
+            (STATE / state.name).touch()
+            (state / "disable").write_text("1")
+    if not UDC.exists() or not read(UDC):
+        return
+    if read(UDC) != "11201000.usb0" or read(GADGET / "functions/ecm.usb0/ifname") != "degas-usb0":
+        raise RuntimeError("Unexpected USB gadget layout")
+    # MTU3 cannot reach IP sleep with the composite gadget bound.
+    (STATE / "gadget").touch()
+    UDC.write_text("\n")
+    # Allow pending WLAN events from the network shutdown to drain.
+    time.sleep(1)
+
+
+def restore():
+    try:
+        if (STATE / "gadget").exists() and UDC.exists() and not read(UDC):
+            UDC.write_text("11201000.usb0\n")
+            subprocess.run(["ip", "address", "replace", "192.168.77.1/30",
+                            "dev", "degas-usb0"], check=True)
+            subprocess.run(["ip", "link", "set", "dev", "degas-usb0", "up"], check=True)
+            (STATE / "gadget").unlink()
+    finally:
+        for mark in STATE.glob("state[1-9]"):
+            (IDLE / mark.name / "disable").write_text("0")
+            mark.unlink()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["prepare"]:
+        prepare()
+    elif sys.argv[1:] == ["restore"]:
+        restore()
+    else:
+        sys.exit("Usage: degas-suspend prepare|restore")

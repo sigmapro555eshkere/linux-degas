@@ -1,0 +1,12 @@
+[Unit]
+Description=Enable tested PSCI idle states on Xiaomi 14T
+ConditionPathExists=/usr/local/libexec/degas-sleep/%v/degas-lpm.ko
+After=systemd-modules-load.service degas-cpuidle-wfi.service
+Before=sleep.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=degas-cpuidle
+ExecStart=/usr/local/libexec/degas-sleep/degas-cpuidle start
+ExecStopPost=/usr/local/libexec/degas-sleep/degas-cpuidle stop

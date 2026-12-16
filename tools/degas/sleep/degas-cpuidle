@@ -1,0 +1,114 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Enable only the PSCI states verified with the MT6897 MCUPM firmware."""
+
+import gzip
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+CPU = Path("/sys/devices/system/cpu")
+READY = Path("/sys/bus/platform/drivers/degas-mcupm/c070000.mcupm/mcdi_ready")
+MARK = Path("/run/degas-cpuidle/owner")
+MODULE = Path(__file__).resolve().parent / os.uname().release
+NAMES = ("cpuoff", "clusteroff", "mcusysoff")
+STATES = [CPU / f"cpu{cpu}/cpuidle/state{n}"
+          for n in range(1, len(NAMES) + 1) for cpu in range(8)]
+
+
+def read(path):
+    return path.read_text().strip()
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def validate():
+    with gzip.open("/proc/config.gz") as config:
+        digest = hashlib.sha256(config.read()).hexdigest()
+    require(digest == read(MODULE / "config.sha256"), "Kernel configuration mismatch")
+    require(read(CPU / "online") == "0-7", "Expected all eight CPUs")
+    require(read(CPU / "cpuidle/current_driver") == "psci_idle", "Expected PSCI idle")
+    clock = CPU.parent / "clockevents/broadcast/current_device"
+    require(read(clock) == "mtk-clkevt", "Missing broadcast timer")
+    require(not Path("/sys/module/degas_lpm").exists(), "MCUPM already managed")
+    for cpu, suffix in enumerate("llllmmmb"):
+        idle = CPU / f"cpu{cpu}/cpuidle"
+        require(read(idle / "state0/name") == "WFI" and
+                read(idle / "state0/disable") == "0", "WFI unavailable")
+        for n in range(1, 9):
+            state = idle / f"state{n}"
+            require(read(state / "disable") == "1", f"Already enabled: {state}")
+            if n <= len(NAMES):
+                require(read(state / "name") == f"{NAMES[n-1]}-{suffix}",
+                        f"Unexpected idle state: {state}")
+
+
+def stop():
+    if not MARK.exists():
+        return
+    for state in reversed(STATES):
+        (state / "disable").write_text("1")
+    if Path("/sys/module/degas_lpm").exists():
+        subprocess.run(["/usr/sbin/rmmod", "degas_lpm"], check=True)
+    MARK.unlink()
+
+
+def start():
+    validate()
+    # Wake the test CPU on each timer expiry so its counters are committed.
+    os.sched_setaffinity(0, {3})
+    trial = CPU / "cpu3/cpuidle/state1"
+    MARK.touch(exist_ok=False)
+    try:
+        # A busy boot CPU may not enter idle on the first timer interval.
+        # ATF needs a CPU_SUSPEND request before MCUPM receives the time.
+        used = read(trial / "usage")
+        refused = read(trial / "rejected")
+        (trial / "disable").write_text("0")
+        for _ in range(250):
+            time.sleep(0.02)
+            if read(trial / "usage") != used or read(trial / "rejected") != refused:
+                break
+        else:
+            raise RuntimeError("CPU3 did not attempt CPU off")
+        (trial / "disable").write_text("1")
+        subprocess.run(["/usr/sbin/insmod", MODULE / "degas-lpm.ko"], check=True)
+        for _ in range(100):
+            if read(READY) == "1":
+                break
+            time.sleep(0.02)
+        else:
+            raise RuntimeError("MCUPM did not acknowledge time sync")
+
+        count = int(read(trial / "usage"))
+        rejected = int(read(trial / "rejected"))
+        (trial / "disable").write_text("0")
+        for _ in range(50):
+            time.sleep(0.02)
+            if int(read(trial / "usage")) > count:
+                break
+            require(int(read(trial / "rejected")) - rejected < 100,
+                    "PSCI repeatedly rejected CPU off")
+        else:
+            raise RuntimeError("No successful CPU off")
+        for state in STATES:
+            (state / "disable").write_text("0")
+        print("MCUPM ready, enabled cpuoff, clusteroff and mcusysoff on CPU0-7")
+    except BaseException:
+        stop()
+        raise
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["start"]:
+        start()
+    elif sys.argv[1:] == ["stop"]:
+        stop()
+    else:
+        sys.exit("Usage: degas-cpuidle start|stop")
