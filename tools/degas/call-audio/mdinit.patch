@@ -1,0 +1,11 @@
+--- a/mdinit.py
++++ b/mdinit.py
+@@ -2491,7 +2491,7 @@
+     "/dev/ccci_ioctl0", "/dev/ccci_ioctl1",
+     "/dev/ccci_ioctl2", "/dev/ccci_ioctl3", "/dev/ccci_ioctl4",
+     "/dev/ccci_imsa", "/dev/ccci_imsc", "/dev/ccci_imsv", "/dev/ccci_imsdc",
+-    "/dev/ccci_imsm", "/dev/ccci_imsem", "/dev/ccci_aud", "/dev/ccci_bip",
++    "/dev/ccci_imsm", "/dev/ccci_imsem", "/dev/ccci_bip",
+     "/dev/ccci_vts", "/dev/ccci_raw_audio", "/dev/ccci_raw_dhl",
+     "/dev/ccci_raw_mdm", "/dev/ccci_raw_netd", "/dev/ccci_raw_usb",
+     "/dev/ccci_ikeraw", "/dev/ccci_ss_xcap",

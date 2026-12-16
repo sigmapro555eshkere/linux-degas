@@ -21,6 +21,13 @@ the pipeline and its temporary CPU frequency request default to off.
 See [the Fedora setup and frame measurements](tools/degas/display/README.md)
 for the KWin settings, workloads and recovery steps.
 
+## Cellular calls on Fedora
+
+The [call audio service](tools/degas/call-audio/README.md) connects
+ModemManager and Plasma Dialer to the MT6897 modem speech path.
+Check the dialer microphone button after reboot. It can start muted
+even when the PipeWire microphone is on.
+
 ## GNSS on Fedora
 
 The [GNSS package](tools/degas/gnss/README.md) builds the MediaTek v051

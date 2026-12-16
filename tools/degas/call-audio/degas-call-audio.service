@@ -1,0 +1,21 @@
+[Unit]
+Description=Xiaomi 14T modem speech routing
+After=degas-audio.service degas-modem-ready.service ModemManager.service user@1000.service
+ConditionPathExists=/dev/ccci_aud
+ConditionPathExists=/proc/asound/X14T/pcm4p/info
+
+[Service]
+User=degas
+SupplementaryGroups=audio
+OpenFile=/dev/ccci_aud:speech
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+ExecStart=/usr/bin/python3 -EsB /usr/libexec/degas-call-audio/calls.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
