@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/math64.h>
 #include <linux/of.h>
+#include <linux/timekeeping.h>
 #include <linux/types.h>
 #include <mtk_clkbuf_ctl.h>
 #include <linux/pm_runtime.h>
@@ -668,32 +669,12 @@ int consys_thermal_query_mt6897(void)
 
 static unsigned long long consys_soc_timestamp_get_mt6897(void)
 {
-#define TICK_PER_MS	(13000)
-	void __iomem *addr = NULL;
-	u32 tick_h = 0, tick_l = 0, tmp_h = 0;
-	u64 timestamp = 0;
-
-	/* 0x1c01_1000	sys_timer@13M (VLPSYS)
-	 * - 0x0008	CNTCV_L	32	System counter count value low
-	 * - 0x000C	CNTCV_H	32	System counter count value high
+	/*
+	 * The time-change detector compares elapsed milliseconds to UTC.
+	 * Reading VLPSYS CNTCV via MMIO can raise SError after resume on
+	 * MT6897. Use the kernel clock that includes time spent suspended.
 	 */
-	addr = ioremap(0x1c011000, 0x10);
-	if (addr) {
-		do {
-			tick_h = CONSYS_REG_READ(addr + 0x000c);
-			tick_l = CONSYS_REG_READ(addr + 0x0008);
-			tmp_h = CONSYS_REG_READ(addr + 0x000c);
-		} while (tick_h != tmp_h);
-		iounmap(addr);
-	} else {
-		pr_info("[%s] remap fail", __func__);
-		return 0;
-	}
-
-	timestamp = ((((u64)tick_h << 32) & 0xFFFFFFFF00000000) | ((u64)tick_l & 0x00000000FFFFFFFF));
-	do_div(timestamp, TICK_PER_MS);
-
-	return timestamp;
+	return ktime_to_ms(ktime_get_boottime());
 }
 
 static unsigned int consys_adie_detection_mt6897(void)
