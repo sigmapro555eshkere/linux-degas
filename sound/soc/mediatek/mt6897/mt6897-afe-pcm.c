@@ -586,13 +586,24 @@ static void mt6897_afe_pcm_free(struct snd_soc_component *component,
 	snd_pcm_lib_preallocate_free_for_all(pcm);
 }
 
+static snd_pcm_uframes_t mt6897_afe_pcm_pointer(struct snd_soc_component *component,
+					       struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id == MT6897_DAI_HOSTLESS_SPEECH)
+		return 0;
+
+	return mtk_afe_pcm_pointer(component, substream);
+}
+
 static const struct snd_soc_component_driver mt6897_afe_component = {
 	.name = AFE_PCM_NAME,
 	.probe = mt6897_afe_component_probe,
 	.pcm_new = mtk_afe_pcm_new,
 	.pcm_free = mt6897_afe_pcm_free,
 	.open = mt6897_afe_pcm_open,
-	.pointer = mtk_afe_pcm_pointer,
+	.pointer = mt6897_afe_pcm_pointer,
 };
 
 static int mt6897_dai_memif_register(struct mtk_base_afe *afe)
@@ -619,6 +630,7 @@ typedef int (*dai_register_cb)(struct mtk_base_afe *);
 static const dai_register_cb dai_register_cbs[] = {
 	mt6897_dai_adda_register,
 	mt6897_dai_i2s_register,
+	mt6897_dai_pcm_register,
 	mt6897_dai_memif_register,
 };
 

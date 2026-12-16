@@ -12,6 +12,8 @@ enum {
 	DEGAS_I2S,
 	DEGAS_CAPTURE,
 	DEGAS_ADDA,
+	DEGAS_SPEECH,
+	DEGAS_MODEM,
 	DEGAS_NUM_LINKS,
 };
 
@@ -207,6 +209,34 @@ static int degas_sound_probe(struct platform_device *pdev)
 		ret = devm_add_action_or_reset(dev, degas_put_codecs, be);
 		if (ret)
 			return ret;
+
+		priv->cpus[DEGAS_SPEECH].dai_name = "Hostless Speech DAI";
+		priv->cpus[DEGAS_MODEM].dai_name = "PCM 1";
+		fe = &priv->links[DEGAS_SPEECH];
+		*fe = (struct snd_soc_dai_link) {
+			.name = "Modem Speech",
+			.stream_name = "Modem Speech",
+			.cpus = &priv->cpus[DEGAS_SPEECH],
+			.num_cpus = 1,
+			.codecs = &priv->dummy,
+			.platforms = &priv->platforms[DEGAS_SPEECH],
+			.num_platforms = 1,
+			.trigger = { SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE },
+			.dynamic = 1,
+			/* Speech shares the existing 48 kHz speaker backend. */
+			.ops = &degas_playback_ops,
+		};
+
+		be = &priv->links[DEGAS_MODEM];
+		*be = (struct snd_soc_dai_link) {
+			.name = "PCM 1",
+			.cpus = &priv->cpus[DEGAS_MODEM],
+			.num_cpus = 1,
+			.codecs = &priv->dummy,
+			.platforms = &priv->platforms[DEGAS_MODEM],
+			.num_platforms = 1,
+			.no_pcm = 1,
+		};
 		priv->card.num_links = DEGAS_NUM_LINKS;
 	}
 

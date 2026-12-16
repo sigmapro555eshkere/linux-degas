@@ -45,6 +45,8 @@ enum {
 	MT6897_DAI_I2S_OUT4,
 	MT6897_DAI_ADDA,
 	MT6897_DAI_I2S_OUT0,
+	MT6897_DAI_PCM1,
+	MT6897_DAI_HOSTLESS_SPEECH,
 	MT6897_DAI_NUM,
 };
 
@@ -89,5 +91,6 @@ struct mt6897_afe_private {
 
 int mt6897_dai_adda_register(struct mtk_base_afe *afe);
 int mt6897_dai_i2s_register(struct mtk_base_afe *afe);
+int mt6897_dai_pcm_register(struct mtk_base_afe *afe);
 
 #endif

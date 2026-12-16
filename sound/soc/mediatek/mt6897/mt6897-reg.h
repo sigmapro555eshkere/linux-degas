@@ -30,6 +30,8 @@ enum {
 #define AFE_APLL2_TUNER_MON0                     0x3c
 #define AFE_SPM_CONTROL_ACK                      0x64
 #define AUDIO_ENGEN_CON0_MON                     0x7c
+#define AFE_PCM1_INTF_CON0                       0xd0
+#define AFE_PCM1_INTF_CON1                       0xd4
 #define AFE_IRQ_MCU_EN                           0x100
 #define AFE_CUSTOM_IRQ_MCU_EN                    0x110
 #define AFE_IRQ_MCU_STATUS                       0x120
@@ -135,8 +137,12 @@ enum {
 #define AFE_CONN025_4                            0x23b0
 #define AFE_CONN025_5                            0x23b4
 #define AFE_CONN025_6                            0x23b8
+#define AFE_CONN106_0                            0x2d40
+#define AFE_CONN107_0                            0x2d60
 #define AFE_CONN108_1                            0x2e04
+#define AFE_CONN108_4                            0x2e10
 #define AFE_CONN109_1                            0x2e24
+#define AFE_CONN109_4                            0x2e30
 #define AFE_CONN116_0                            0x2f00
 #define AFE_CONN116_1                            0x2f04
 #define AFE_CONN116_2                            0x2f08

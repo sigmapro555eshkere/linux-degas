@@ -187,10 +187,12 @@ static const struct snd_kcontrol_new mtk_dai_i2s_controls[] = {
 
 static const struct snd_kcontrol_new mtk_i2sout0_ch1_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("DL0_CH1", AFE_CONN108_1, I_DL0_CH1, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN108_4, I_PCM_1_CAP_CH1, 1, 0),
 };
 
 static const struct snd_kcontrol_new mtk_i2sout0_ch2_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("DL0_CH2", AFE_CONN109_1, I_DL0_CH2, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("PCM_1_CAP_CH1", AFE_CONN109_4, I_PCM_1_CAP_CH1, 1, 0),
 };
 
 /*
@@ -282,6 +284,8 @@ static const struct snd_soc_dapm_route mtk_dai_i2s_routes[] = {
 	{"I2SOUT0", NULL, "I2SOUT0_CH2"},
 	{"I2SOUT0_CH1", "DL0_CH1", "DL0"},
 	{"I2SOUT0_CH2", "DL0_CH2", "DL0"},
+	{"I2SOUT0_CH1", "PCM_1_CAP_CH1", "Hostless Speech DL"},
+	{"I2SOUT0_CH2", "PCM_1_CAP_CH1", "Hostless Speech DL"},
 	{"I2SOUT0", NULL, "I2SOUT0_EN"},
 	{"I2SOUT0", NULL, "I2SIN0_EN"},
 	{"I2SOUT0", NULL, APLL2_W_NAME},
