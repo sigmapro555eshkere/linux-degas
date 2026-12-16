@@ -1,4 +1,45 @@
-# Xiaomi 14T P2 display on Fedora
+# Xiaomi 14T display on Fedora
+
+## Experimental Goodix GT9916 and N12A 42 support
+
+**Untested on device.** The active panel is selected by the outgoing DSI0
+link in the LK device tree. The shared SPI2 node describes both touch
+controllers. Neither its Goodix properties nor the panel name identify
+the fitted touch controller.
+
+| Kernel command line | Behavior |
+| --- | --- |
+| No touch override | Keep the existing FocalTech FT3683 driver. |
+| `degas_touch=goodix` | Select the experimental Berlin D path instead of probing FT3683. |
+| No refresh override | Keep the LK refresh setting. EFI DRM reports nominal 60 Hz and 71 × 153 mm on a recognized N12A 42. |
+| `degas_fps=n12a42` | On an active N12A 42-02-0a only, expose 60, 90, 120 and 144 Hz with 60 Hz preferred. |
+| `degas_fps=p2` | Use the existing P2 settings only on N12A 36-02-0b. |
+
+Use the existing degas configuration with `CONFIG_DEGAS_DISP=y`,
+`CONFIG_DRM_EFIDRM=y`, `CONFIG_TOUCHSCREEN_DEGAS_FT3683=y`,
+`CONFIG_SPMI_MTK_PMIF=y` and `CONFIG_SPI=n`. Both touch paths use the
+same board driver, power supplies and 32-byte FIFO. The Goodix path
+requires a checksummed firmware version with a patch PID beginning
+with `9916`, a valid IC_INFO layout and an already configured controller.
+It polls up to ten contacts and acknowledges events. It does not install
+firmware or calibration data. A probe failure leaves touch unavailable.
+
+The refresh commands follow `n12a42_fps*` in the nyx panel tables.
+LK must already have initialized scanout. The P2 pipeline, boost and
+TE timing overrides below are unavailable for N12A 42.
+
+Run `python3 tools/degas/display/test-goodix.py` from the source tree
+with a host C compiler supporting ASan and UBSan. The test substitutes
+synthetic SPI, input, DT and DSI operations. It cannot verify wiring,
+controller firmware, physical frame delivery or timing.
+
+TODO(verify) On a matching unit, check scanout in the LK mode first.
+Change only one option per run. Check the actual PID, contact positions,
+multi-touch release and suspend/resume through evdev. Verify refresh
+changes separately with the active DSI0 link and measured frame periods.
+Remove the experimental options to return to the default paths.
+
+## P2 display at 120 Hz
 
 Use a kernel with `CONFIG_DEGAS_DISP=y`, the EFI DRM driver and
 `degas_fps=p2` on the kernel command line. The hardware test used
