@@ -28,7 +28,7 @@
  * Это защита от записи «вслепую» в чужое состояние.
  *
  * HACK(degas): reuse the LK display pipeline for EFI DRM. For the
- * n12a 36-02-0b P2 panel, only the DDIC needs a new refresh setting.
+ * n12a 36-02-0b P2 and experimental 42-02-0a panels, only the DDIC needs a new refresh setting.
  *
  * Почему драйвер сам ищет узел, а не получает platform_device. Узлы
  * /reserved-memory не превращаются в platform_device: of_platform_default_
@@ -115,8 +115,8 @@ static const struct degas_guard degas_guards[] = {
 static void __iomem *disp_regs;
 static void *disp_fb;
 static DEFINE_MUTEX(degas_lock);
-static bool degas_p2_requested __initdata;
-static bool degas_p2_panel;
+static enum degas_panel degas_requested __initdata;
+static enum degas_panel degas_panel;
 static bool degas_te_sync;
 static unsigned int degas_te_advance_us;
 static unsigned int degas_panel_hz;
@@ -211,31 +211,39 @@ static void degas_boost_frame(void)
 /* The current UEFI replaces the LK command line, including the build ID. */
 static int __init degas_fps_setup(char *value)
 {
-	if (!value || strcmp(value, "p2"))
+	if (value && !strcmp(value, "p2"))
+		degas_requested = DEGAS_PANEL_36_P2;
+	else if (value && !strcmp(value, "n12a42"))
+		degas_requested = DEGAS_PANEL_42;
+	else
 		return -EINVAL;
 
-	degas_p2_requested = true;
 	return 0;
 }
 early_param("degas_fps", degas_fps_setup);
 
-static bool __init degas_find_p2_panel(void)
+static enum degas_panel __init degas_find_panel(void)
 {
-	struct device_node *dsi, *panel;
-	bool match;
+	struct device_node *dsi __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "mediatek,dsi0");
+	struct device_node *panel __free(device_node) = NULL;
 
-	if (!degas_p2_requested)
-		return false;
+	if (!of_device_is_available(dsi))
+		return DEGAS_PANEL_DEFAULT;
 
-	dsi = of_find_compatible_node(NULL, NULL, "mediatek,dsi0");
-	if (!dsi)
-		return false;
-
+	/* Both panels can be present. Only DSI0's outgoing link selects one. */
 	panel = of_graph_get_remote_node(dsi, 0, 0);
-	match = of_device_is_compatible(panel, "n12a_36_02_0b_dsc_cmd,lcm");
-	of_node_put(panel);
-	of_node_put(dsi);
-	return match;
+	if (of_device_is_compatible(panel, "n12a_42_02_0a_dsc_cmd,lcm")) {
+		if (degas_requested != DEGAS_PANEL_42)
+			return DEGAS_PANEL_42_FIXED;
+		pr_warn("degas-disp: experimental N12A 42 refresh, untested on device\n");
+		return DEGAS_PANEL_42;
+	}
+	if (degas_requested == DEGAS_PANEL_36_P2 &&
+	    of_device_is_compatible(panel, "n12a_36_02_0b_dsc_cmd,lcm"))
+		return DEGAS_PANEL_36_P2;
+
+	return DEGAS_PANEL_DEFAULT;
 }
 
 static inline void __iomem *reg(u32 addr)
@@ -340,7 +348,7 @@ static int degas_dsi_write(const u8 *data, size_t len)
 			      DEGAS_DSI_CMD_DONE, "panel command", &status);
 }
 
-static int degas_set_panel_refresh(unsigned int hz)
+static int degas_set_p2_refresh(unsigned int hz)
 {
 	/* Stock n12a36_fps*_p2 tables from panel-xiaomi-n12a-data.h in nyx. */
 	static const u8 selector[] = { [60] = 0x30, [90] = 0x02,
@@ -377,16 +385,37 @@ static int degas_set_panel_refresh(unsigned int hz)
 		return -EINVAL;
 
 	refresh[1] = selector[hz];
-	/* A partial command sequence can leave the DDIC in an unknown mode. */
-	degas_panel_hz = 0;
 	for (i = 0; i < ARRAY_SIZE(commands); i++) {
 		ret = degas_dsi_write(commands[i].data, commands[i].len);
 		if (ret)
 			return ret;
 	}
 
-	degas_panel_hz = hz;
 	return 0;
+}
+
+/* HACK(degas): n12a42_fps* from nyx panel-xiaomi-n12a-data.h. */
+static int degas_set_42_refresh(unsigned int hz)
+{
+	static const u8 mode60[][2] = { { 0x5a, 0x01 }, { 0x2f, 0x30 }, { 0x6d, 0x00 } };
+	static const u8 selector[] = { [90] = 0x01, [120] = 0x00, [144] = 0x02 };
+	u8 refresh[] = { 0x2f, 0 };
+	unsigned int i;
+	int ret;
+
+	if (hz == 60) {
+		for (i = 0; i < ARRAY_SIZE(mode60); i++) {
+			ret = degas_dsi_write(mode60[i], sizeof(mode60[i]));
+			if (ret)
+				return ret;
+		}
+		return 0;
+	}
+
+	if (hz != 90 && hz != 120 && hz != 144)
+		return -EINVAL;
+	refresh[1] = selector[hz];
+	return degas_dsi_write(refresh, sizeof(refresh));
 }
 
 static int degas_wait_te_poll(unsigned int timeout_us, unsigned int poll_us)
@@ -687,10 +716,15 @@ static int degas_push_frame(enum degas_frame frame, bool report, unsigned int hz
 	if (ret)
 		goto out_unlock;
 
-	if (hz && degas_p2_panel && hz != degas_panel_hz) {
-		ret = degas_set_panel_refresh(hz);
+	if (hz && hz != degas_panel_hz &&
+	    (degas_panel == DEGAS_PANEL_36_P2 || degas_panel == DEGAS_PANEL_42)) {
+		/* A partial sequence leaves the DDIC in an unknown mode. */
+		degas_panel_hz = 0;
+		ret = degas_panel == DEGAS_PANEL_42 ? degas_set_42_refresh(hz) :
+						      degas_set_p2_refresh(hz);
 		if (ret)
 			goto out_unlock;
+		degas_panel_hz = hz;
 	}
 
 	if (frame == DEGAS_FRAME_GREY)
@@ -740,11 +774,11 @@ void *degas_disp_scanout(void)
 }
 EXPORT_SYMBOL_GPL(degas_disp_scanout);
 
-bool degas_disp_has_refresh_modes(void)
+enum degas_panel degas_disp_panel(void)
 {
-	return degas_p2_panel;
+	return degas_panel;
 }
-EXPORT_SYMBOL_GPL(degas_disp_has_refresh_modes);
+EXPORT_SYMBOL_GPL(degas_disp_panel);
 
 int degas_disp_flush(unsigned int hz)
 {
@@ -799,7 +833,7 @@ static ssize_t te_period_ns_show(struct kobject *kobj,
 	int ret;
 
 	mutex_lock(&degas_lock);
-	if (!degas_p2_panel) {
+	if (degas_panel != DEGAS_PANEL_36_P2) {
 		ret = -EOPNOTSUPP;
 		goto out_unlock;
 	}
@@ -845,7 +879,7 @@ static ssize_t te_sync_store(struct kobject *kobj,
 		return ret;
 
 	mutex_lock(&degas_lock);
-	if (degas_p2_panel)
+	if (degas_panel == DEGAS_PANEL_36_P2)
 		degas_te_sync = enabled;
 	else
 		ret = -EOPNOTSUPP;
@@ -866,7 +900,7 @@ static ssize_t te_advance_us_store(struct kobject *kobj,
 	unsigned int advance_us;
 	int ret;
 
-	if (!degas_p2_panel)
+	if (degas_panel != DEGAS_PANEL_36_P2)
 		return -EOPNOTSUPP;
 
 	ret = kstrtouint(buf, 10, &advance_us);
@@ -898,7 +932,7 @@ static ssize_t pipeline_store(struct kobject *kobj, struct kobj_attribute *attr,
 		return ret;
 
 	guard(mutex)(&degas_lock);
-	if (!degas_p2_panel || (enable && !degas_te_sync))
+	if (degas_panel != DEGAS_PANEL_36_P2 || (enable && !degas_te_sync))
 		return -EOPNOTSUPP;
 	ret = degas_drain_frame();
 	if (ret)
@@ -926,7 +960,7 @@ static ssize_t pipeline_boost_store(struct kobject *kobj, struct kobj_attribute 
 		return ret;
 
 	guard(mutex)(&degas_lock);
-	if (!degas_p2_panel || !IS_ENABLED(CONFIG_CPU_FREQ))
+	if (degas_panel != DEGAS_PANEL_36_P2 || !IS_ENABLED(CONFIG_CPU_FREQ))
 		return -EOPNOTSUPP;
 	if (!enable)
 		degas_drop_boost();
@@ -1041,8 +1075,9 @@ static int __init degas_disp_init(void)
 	}
 
 	mutex_lock(&degas_lock);
-	degas_p2_panel = guards_match && degas_find_p2_panel();
-	if (degas_p2_panel) {
+	if (guards_match)
+		degas_panel = degas_find_panel();
+	if (degas_panel == DEGAS_PANEL_36_P2) {
 		degas_te_sync = true;
 		degas_te_advance_us = DEGAS_P2_TE_ADVANCE_US;
 	}
