@@ -14,7 +14,7 @@ if INPUT_TOUCHSCREEN
 
 config TOUCHSCREEN_DEGAS_FT3683
 	bool "Xiaomi 14T (degas) FT3683 bring-up"
-	depends on ARM64 && OF && !SPI && !SUSPEND
+	depends on ARM64 && OF && !SPI
 	depends on SPMI_MTK_PMIF=y
 	select CRC_CCITT
 	help

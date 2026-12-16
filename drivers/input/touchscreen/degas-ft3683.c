@@ -807,6 +807,30 @@ static int degas_touch_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int degas_touch_suspend(struct device *dev)
+{
+	struct degas_touch *touch = dev_get_drvdata(dev);
+
+	/* Drain SPI before the suppliers suspend. Keep the LK rails in place. */
+	degas_touch_stop(touch);
+	if (touch->touching) {
+		input_report_key(touch->input, BTN_TOUCH, 0);
+		input_sync(touch->input);
+		touch->touching = false;
+	}
+	return 0;
+}
+
+static int degas_touch_resume(struct device *dev)
+{
+	struct degas_touch *touch = dev_get_drvdata(dev);
+
+	schedule_delayed_work(&touch->work, msecs_to_jiffies(20));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(degas_touch_pm, degas_touch_suspend, degas_touch_resume);
+
 static void degas_touch_shutdown(struct platform_device *pdev)
 {
 	struct degas_touch *touch = platform_get_drvdata(pdev);
@@ -818,7 +842,10 @@ static void degas_touch_shutdown(struct platform_device *pdev)
 static struct platform_driver degas_touch_driver = {
 	.probe = degas_touch_probe,
 	.shutdown = degas_touch_shutdown,
-	.driver = { .name = "degas-ft3683" },
+	.driver = {
+		.name = "degas-ft3683",
+		.pm = pm_sleep_ptr(&degas_touch_pm),
+	},
 };
 
 static void degas_touch_unregister(void *data)
