@@ -12,7 +12,6 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
-#include <linux/input/mt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
@@ -28,8 +27,6 @@
 #include <linux/spmi.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
-
-#include "degas-touch.h"
 
 #define SPI_CFG0		0x00
 #define SPI_CFG1		0x04
@@ -47,6 +44,7 @@
 #define SPI_CS_POL		BIT(7)
 #define SPI_DMA			GENMASK(11, 10)
 #define SPI_BASE_CMD		(GENMASK(13, 12) | GENMASK(19, 18) | GENMASK(23, 22))
+#define SPI_FIFO_BYTES		32
 
 #define CLK_SPI2_MUX		GENMASK(26, 24)
 #define CLK_SPI2_PWR_DOWN	BIT(31)
@@ -78,19 +76,8 @@
 #define FTS_REPORT		0x01
 #define FTS_READ_CRC		0xa0
 #define FTS_HEADER_BYTES	7
-
-/* The stock DT lists both controllers on the same chip select. */
-static bool goodix __ro_after_init;
-
-static int __init degas_touch_setup(char *value)
-{
-	if (strcmp(value, "goodix"))
-		return 0;
-
-	goodix = true;
-	return 1;
-}
-__setup("degas_touch=", degas_touch_setup);
+#define FTS_X_MAX		121999
+#define FTS_Y_MAX		271199
 
 static const unsigned int saved_offsets[] = {
 	SPI_CFG0, SPI_CFG1, SPI_PAD_SEL, SPI_CFG2, SPI_CFG3,
@@ -114,7 +101,6 @@ struct degas_touch {
 	struct input_dev *input;
 	struct delayed_work work;
 	u32 saved_spi[ARRAY_SIZE(saved_offsets)];
-	u32 event_addr;
 	u32 saved_cmd;
 	u32 saved_mux;
 	u32 saved_gate;
@@ -415,22 +401,6 @@ static bool late_pinctrl;
 module_param(late_pinctrl, bool, 0644);
 MODULE_PARM_DESC(late_pinctrl, "Wait for modular MT6897 pinctrl on the next FT3683 probe");
 
-static bool degas_goodix_matches(void)
-{
-	struct device_node *np __free(device_node) = of_find_node_by_path(DEGAS_TOUCH_NODE);
-	const char *fw;
-	u32 x, y, factor;
-
-	return np && !of_property_read_string(np, "goodix,firmware-name", &fw) &&
-	       !strcmp(fw, "goodix_firmware_degas") &&
-	       !of_property_read_u32(np, "goodix,panel-max-x", &x) && x == DEGAS_X_MAX &&
-	       !of_property_read_u32(np, "goodix,panel-max-y", &y) && y == DEGAS_Y_MAX &&
-	       !of_property_read_u32(np, "goodix,super-resolution-factor", &factor) &&
-	       factor == DEGAS_SCALE &&
-	       degas_touch_gpio_matches(np, "goodix,reset-gpio", 60) &&
-	       degas_touch_gpio_matches(np, "goodix,avdd-gpio", 73);
-}
-
 static int degas_touch_gpio_init(struct degas_touch *touch)
 {
 	static const struct resource resource =
@@ -463,21 +433,20 @@ static int degas_touch_gpio_init(struct degas_touch *touch)
 	if (use_pinctrl) {
 		struct device_node *np __free(device_node) = of_find_node_by_path(DEGAS_TOUCH_NODE);
 		struct fwnode_handle *node;
-		const char *reset = goodix ? "goodix,reset" : "focaltech,reset";
 
 		if (!np ||
-		    (!goodix && !degas_touch_gpio_matches(np, "focaltech,reset-gpio", 60)) ||
+		    !degas_touch_gpio_matches(np, "focaltech,reset-gpio", 60) ||
 		    !degas_touch_gpio_matches(np, "goodix,avdd-gpio", 73))
 			return -ENODEV;
 		node = of_fwnode_handle(np);
-		touch->reset_gpio = devm_fwnode_gpiod_get_index(dev, node, reset, 0,
-							       GPIOD_ASIS, "touch-reset");
+		touch->reset_gpio = devm_fwnode_gpiod_get_index(dev, node, "focaltech,reset", 0,
+							       GPIOD_ASIS, "ft3683-reset");
 		if (IS_ERR(touch->reset_gpio))
 			return dev_err_probe(dev, PTR_ERR(touch->reset_gpio), "reset GPIO\n");
 
 		/* The stock touch node shares the AVDD pin between panel variants. */
 		touch->avdd_gpio = devm_fwnode_gpiod_get_index(dev, node, "goodix,avdd", 0,
-							      GPIOD_ASIS, "touch-avdd");
+							      GPIOD_ASIS, "ft3683-avdd");
 		if (IS_ERR(touch->avdd_gpio))
 			return dev_err_probe(dev, PTR_ERR(touch->avdd_gpio), "AVDD GPIO\n");
 	}
@@ -526,18 +495,11 @@ static int degas_touch_power_on(struct degas_touch *touch)
 	ret = vtp_set_enable(touch->board, true);
 	if (ret)
 		return ret;
-	/* Berlin VDDIO and AVDD settling times from goodix_berlin_power_on(). */
-	if (goodix)
-		usleep_range(3000, 3100);
-	else
-		usleep_range(1000, 1200);
+	usleep_range(1000, 1200);
 	ret = degas_touch_gpio_set(touch, touch->avdd_gpio, GPIO_AVDD_DOUT, GPIO_AVDD, true);
 	if (ret)
 		return ret;
-	if (goodix)
-		usleep_range(15000, 15100);
-	else
-		usleep_range(510, 700);
+	usleep_range(510, 700);
 	ret = degas_touch_gpio_set(touch, touch->reset_gpio, GPIO_RESET_DOUT, GPIO_RESET, true);
 	if (ret)
 		return ret;
@@ -594,7 +556,8 @@ static int degas_touch_spi_on(struct degas_touch *touch)
 	return 0;
 }
 
-int degas_touch_transfer(struct degas_touch *touch, const u8 *tx, u8 *rx, size_t length)
+static int degas_touch_transfer(struct degas_touch *touch, const u8 *tx, u8 *rx,
+				size_t length)
 {
 	void __iomem *spi = touch->spi;
 	const u32 cmd = SPI_BASE_CMD | SPI_CS_POL;
@@ -703,10 +666,10 @@ static void degas_touch_restore(void *data)
 	if (touch->power_owned) {
 		if (degas_touch_gpio_set(touch, touch->reset_gpio,
 					 GPIO_RESET_DOUT, GPIO_RESET, false))
-			dev_warn(touch->dev, "could not assert touch reset\n");
+			dev_warn(touch->dev, "could not assert FT3683 reset\n");
 		usleep_range(2100, 2300);
 		if (degas_touch_gpio_set(touch, touch->avdd_gpio, GPIO_AVDD_DOUT, GPIO_AVDD, false))
-			dev_warn(touch->dev, "could not disable touch AVDD\n");
+			dev_warn(touch->dev, "could not disable FT3683 AVDD\n");
 		usleep_range(1000, 1200);
 		if (vtp_set_enable(board, touch->saved_vtp & BIT(0)))
 			dev_warn(touch->dev, "could not restore VTP enable\n");
@@ -725,14 +688,15 @@ static bool fts_decode_contact(const u8 *report, unsigned int *x,
 		return false;
 	raw_x = ((record[0] & 0xf) << 12) | (record[1] << 4) | (record[4] >> 4);
 	raw_y = ((record[2] & 0xf) << 12) | (record[3] << 4) | (record[4] & 0xf);
-	*x = (raw_x * DEGAS_SCALE) >> 4;
-	*y = (raw_y * DEGAS_SCALE) >> 4;
+	*x = (raw_x * 100) >> 4;
+	*y = (raw_y * 100) >> 4;
 	*down = event != 1;
-	return *x <= DEGAS_X_MAX && *y <= DEGAS_Y_MAX;
+	return *x <= FTS_X_MAX && *y <= FTS_Y_MAX;
 }
 
-static void fts_poll(struct degas_touch *touch)
+static void degas_touch_poll(struct work_struct *work)
 {
+	struct degas_touch *touch = container_of(to_delayed_work(work), struct degas_touch, work);
 	struct input_dev *input = touch->input;
 	unsigned int x, y;
 	u8 report[16];
@@ -753,41 +717,12 @@ static void fts_poll(struct degas_touch *touch)
 			input_sync(input);
 		}
 		touch->touching = down;
+	} else if (touch->touching && time_after_eq(jiffies, touch->last_contact +
+						 msecs_to_jiffies(120))) {
+		input_report_key(input, BTN_TOUCH, 0);
+		input_sync(input);
+		touch->touching = false;
 	}
-}
-
-static void degas_touch_release(struct degas_touch *touch)
-{
-	if (!touch->touching)
-		return;
-	if (goodix)
-		input_mt_sync_frame(touch->input);
-	else
-		input_report_key(touch->input, BTN_TOUCH, 0);
-	input_sync(touch->input);
-	touch->touching = false;
-}
-
-static void degas_touch_poll(struct work_struct *work)
-{
-	struct degas_touch *touch = container_of(to_delayed_work(work), struct degas_touch, work);
-	int count;
-
-	if (goodix) {
-		count = degas_goodix_poll(touch, touch->input, touch->event_addr);
-		if (count >= 0) {
-			touch->touching = count > 0;
-			touch->last_contact = jiffies;
-		} else if (count != -EAGAIN) {
-			dev_warn_ratelimited(touch->dev, "Goodix event failed: %d\n", count);
-		}
-	} else {
-		fts_poll(touch);
-	}
-
-	if (touch->touching &&
-	    time_after_eq(jiffies, touch->last_contact + msecs_to_jiffies(120)))
-		degas_touch_release(touch);
 	schedule_delayed_work(&touch->work, msecs_to_jiffies(20));
 }
 
@@ -798,49 +733,13 @@ static void degas_touch_stop(void *data)
 	cancel_delayed_work_sync(&touch->work);
 }
 
-static int fts_init(struct degas_touch *touch, struct input_dev *input)
-{
-	struct device *dev = touch->dev;
-	u8 id_h, id_l, raw_mode;
-	int ret;
-
-	ret = fts_read_id(touch, FTS_CHIP_ID_H, &id_h);
-	if (!ret)
-		ret = fts_read_id(touch, FTS_CHIP_ID_L, &id_l);
-	if (ret)
-		return dev_err_probe(dev, ret, "FT3683 ID read failed\n");
-	if (id_h != 0x36 || id_l != 0x83)
-		return dev_err_probe(dev, -ENODEV, "unexpected touch ID %02x%02x\n", id_h, id_l);
-
-	ret = fts_read(touch, FTS_RAW_MODE, &raw_mode, 1);
-	if (ret)
-		return dev_err_probe(dev, ret, "FT3683 mode read failed\n");
-	if (raw_mode != 0 && raw_mode != FTS_RAW_ENABLED)
-		return dev_err_probe(dev, -ENODEV, "unexpected FT3683 mode %02x\n", raw_mode);
-	if (raw_mode == FTS_RAW_ENABLED) {
-		touch->raw_mode_changed = true;
-		ret = fts_set_raw_mode(touch, 0);
-		if (ret)
-			return dev_err_probe(dev, ret, "FT3683 contact mode setup failed\n");
-	}
-
-	input->name = "Xiaomi 14T FT3683 touchscreen";
-	__set_bit(INPUT_PROP_DIRECT, input->propbit);
-	input_set_capability(input, EV_KEY, BTN_TOUCH);
-	input_set_abs_params(input, ABS_X, 0, DEGAS_X_MAX, 0, 0);
-	input_set_abs_params(input, ABS_Y, 0, DEGAS_Y_MAX, 0, 0);
-	return 0;
-}
-
 static int degas_touch_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct degas_touch *touch;
 	struct input_dev *input;
+	u8 id_h, id_l, raw_mode;
 	int ret;
-
-	if (goodix && !degas_goodix_matches())
-		return dev_err_probe(dev, -ENODEV, "unexpected Goodix wiring or geometry\n");
 
 	touch = devm_kzalloc(dev, sizeof(*touch), GFP_KERNEL);
 	if (!touch)
@@ -864,23 +763,36 @@ static int degas_touch_probe(struct platform_device *pdev)
 	ret = degas_touch_spi_on(touch);
 	if (ret)
 		return dev_err_probe(dev, ret, "SPI2 setup failed\n");
+	ret = fts_read_id(touch, FTS_CHIP_ID_H, &id_h);
+	if (!ret)
+		ret = fts_read_id(touch, FTS_CHIP_ID_L, &id_l);
+	if (ret)
+		return dev_err_probe(dev, ret, "FT3683 ID read failed\n");
+	if (id_h != 0x36 || id_l != 0x83)
+		return dev_err_probe(dev, -ENODEV, "unexpected touch ID %02x%02x\n", id_h, id_l);
+
+	ret = fts_read(touch, FTS_RAW_MODE, &raw_mode, 1);
+	if (ret)
+		return dev_err_probe(dev, ret, "FT3683 mode read failed\n");
+	if (raw_mode != 0 && raw_mode != FTS_RAW_ENABLED)
+		return dev_err_probe(dev, -ENODEV, "unexpected FT3683 mode %02x\n", raw_mode);
+	if (raw_mode == FTS_RAW_ENABLED) {
+		touch->raw_mode_changed = true;
+		ret = fts_set_raw_mode(touch, 0);
+		if (ret)
+			return dev_err_probe(dev, ret, "FT3683 contact mode setup failed\n");
+	}
 
 	input = devm_input_allocate_device(dev);
 	if (!input)
 		return -ENOMEM;
 	touch->input = input;
+	input->name = "Xiaomi 14T FT3683 touchscreen";
 	input->id.bustype = BUS_SPI;
-	if (goodix) {
-		dev_warn(dev, "experimental Goodix GT9916, untested on device\n");
-		ret = degas_goodix_init(touch, input, &touch->event_addr);
-		if (ret)
-			return dev_err_probe(dev, ret, "Goodix initialization failed\n");
-	} else {
-		ret = fts_init(touch, input);
-		if (ret)
-			return ret;
-	}
-
+	__set_bit(INPUT_PROP_DIRECT, input->propbit);
+	input_set_capability(input, EV_KEY, BTN_TOUCH);
+	input_set_abs_params(input, ABS_X, 0, FTS_X_MAX, 0, 0);
+	input_set_abs_params(input, ABS_Y, 0, FTS_Y_MAX, 0, 0);
 	ret = input_register_device(input);
 	if (ret)
 		return ret;
@@ -891,7 +803,7 @@ static int degas_touch_probe(struct platform_device *pdev)
 		return ret;
 	platform_set_drvdata(pdev, touch);
 	schedule_delayed_work(&touch->work, msecs_to_jiffies(20));
-	dev_info(dev, "%s ready, polling contact reports over SPI2\n", input->name);
+	dev_info(dev, "FT3683 (3683) ready, polling contact reports over SPI2\n");
 	return 0;
 }
 
@@ -901,7 +813,11 @@ static int degas_touch_suspend(struct device *dev)
 
 	/* Drain SPI before the suppliers suspend. Keep the LK rails in place. */
 	degas_touch_stop(touch);
-	degas_touch_release(touch);
+	if (touch->touching) {
+		input_report_key(touch->input, BTN_TOUCH, 0);
+		input_sync(touch->input);
+		touch->touching = false;
+	}
 	return 0;
 }
 
@@ -995,7 +911,7 @@ static int degas_board_probe(struct platform_device *pdev)
 	child = platform_device_register_resndata(dev, "degas-ft3683",
 						  PLATFORM_DEVID_NONE, &spi, 1, NULL, 0);
 	if (IS_ERR(child))
-		return dev_err_probe(dev, PTR_ERR(child), "could not register touchscreen\n");
+		return dev_err_probe(dev, PTR_ERR(child), "could not register FT3683\n");
 
 	return devm_add_action_or_reset(dev, degas_touch_unregister, child);
 }
@@ -1025,16 +941,10 @@ static int __init degas_touch_init(void)
 	np = of_find_node_by_path(DEGAS_TOUCH_NODE);
 	if (!np)
 		return 0;
-	ret = of_device_is_available(np) && of_device_is_compatible(np, "xiaomi,touch-spi");
-	if (ret && !goodix)
-		ret = !of_property_read_u32(np, "focaltech,super-resolution-factors", &factor) &&
-		      factor == DEGAS_SCALE &&
-		      !of_property_read_u32_array(np, "focaltech,display-coords", coords, 4) &&
-		      !coords[0] && !coords[1] && coords[2] == DEGAS_X_MAX &&
-		      coords[3] == DEGAS_Y_MAX;
-	if (ret && goodix)
-		ret = of_property_match_string(np, "goodix,firmware-name",
-					       "goodix_firmware_degas") >= 0;
+	ret = of_device_is_available(np) && of_device_is_compatible(np, "xiaomi,touch-spi") &&
+	      !of_property_read_u32(np, "focaltech,super-resolution-factors", &factor) &&
+	      factor == 100 && !of_property_read_u32_array(np, "focaltech,display-coords", coords, 4) &&
+	      !coords[0] && !coords[1] && coords[2] == FTS_X_MAX && coords[3] == FTS_Y_MAX;
 	of_node_put(np);
 	if (!ret)
 		return -ENODEV;

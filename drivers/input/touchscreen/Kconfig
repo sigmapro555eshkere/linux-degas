@@ -20,8 +20,6 @@ config TOUCHSCREEN_DEGAS_FT3683
 	help
 	  Enable the board-specific FIFO transport and single-touch input
 	  for the FocalTech FT3683 fitted to Xiaomi 14T devices.
-	  The experimental Goodix GT9916 alternative is untested on
-	  hardware. Select it explicitly with degas_touch=goodix.
 
 config TOUCHSCREEN_88PM860X
 	tristate "Marvell 88PM860x touchscreen"

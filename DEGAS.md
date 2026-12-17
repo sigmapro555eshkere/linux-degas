@@ -1,10 +1,5 @@
 # linux-degas
 
-> **Experimental branch `experimental/degas-goodix` — untested on device.**
-> The [Goodix GT9916 and N12A 42 changes](tools/degas/display/README.md)
-> have only been built and tested on the host. Hardware results below
-> refer to earlier builds of the base port.
-
 Linux kernel sources for the Xiaomi 14T (degas, MediaTek MT6897).
 
 The `degas-base` branch contains the Linux 7.3.5 release archive.
