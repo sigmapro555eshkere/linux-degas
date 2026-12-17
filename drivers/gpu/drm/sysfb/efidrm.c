@@ -91,7 +91,7 @@ out:
 struct efidrm_device {
 	struct drm_sysfb_device sysfb;
 	bool degas_scanout;
-	unsigned int degas_preferred_hz;
+	bool degas_refresh_modes;
 
 	/* modesetting */
 	u32 formats[DRM_SYSFB_PLANE_NFORMATS(1)];
@@ -117,7 +117,7 @@ static const struct drm_display_mode efidrm_degas_modes[] = {
 		   347526, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
 	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
 		   463368, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
-	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER,
+	{ DRM_MODE("1220x2712", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 		   556041, 1220, 1380, 1382, 1386, 0, 2712, 2766, 2776, 2786, 0, 0) },
 };
 
@@ -225,7 +225,7 @@ static enum drm_mode_status efidrm_mode_valid(struct drm_crtc *crtc,
 	struct efidrm_device *efi = container_of(crtc, struct efidrm_device, crtc);
 	unsigned int i;
 
-	if (!efi->degas_preferred_hz)
+	if (!efi->degas_refresh_modes)
 		return drm_sysfb_crtc_helper_mode_valid(crtc, mode);
 
 	for (i = 0; i < ARRAY_SIZE(efidrm_degas_modes); i++)
@@ -254,7 +254,7 @@ static int efidrm_get_modes(struct drm_connector *connector)
 	struct efidrm_device *efi = container_of(connector, struct efidrm_device, connector);
 	unsigned int i;
 
-	if (!efi->degas_preferred_hz)
+	if (!efi->degas_refresh_modes)
 		return drm_sysfb_connector_helper_get_modes(connector);
 
 	connector->display_info.width_mm = 71;
@@ -265,8 +265,6 @@ static int efidrm_get_modes(struct drm_connector *connector)
 		mode = drm_mode_duplicate(connector->dev, &efidrm_degas_modes[i]);
 		if (!mode)
 			break;
-		if (drm_mode_vrefresh(mode) == efi->degas_preferred_hz)
-			mode->type |= DRM_MODE_TYPE_PREFERRED;
 		drm_mode_probed_add(connector, mode);
 	}
 	return i;
@@ -375,19 +373,7 @@ static struct efidrm_device *efidrm_device_create(struct drm_driver *drv,
 			return ERR_PTR(-EPROBE_DEFER);
 
 		iosys_map_set_vaddr(&sysfb->fb_addr, screen_base);
-		switch (degas_disp_panel()) {
-		case DEGAS_PANEL_36_P2:
-			efi->degas_preferred_hz = 144;
-			break;
-		case DEGAS_PANEL_42:
-			efi->degas_preferred_hz = 60;
-			break;
-		case DEGAS_PANEL_42_FIXED:
-			sysfb->fb_mode = drm_sysfb_mode(width, height, 71, 153);
-			break;
-		default:
-			break;
-		}
+		efi->degas_refresh_modes = degas_disp_has_refresh_modes();
 	}
 
 	/*
